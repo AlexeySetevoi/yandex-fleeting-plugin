@@ -30,11 +30,6 @@ const (
 
 	// как часто Update повторяет удаление сломанной ВМ
 	brokenDeleteRetry = time.Minute
-
-	// пауза после отказа всех размещений, удваивается до backoffMax;
-	// backoffMax же — сколько ждём исхода пробного инстанса
-	backoffMin = 10 * time.Second
-	backoffMax = 5 * time.Minute
 )
 
 // Порядок, в котором пробуются размещения для нового инстанса.
@@ -180,6 +175,8 @@ func (g *InstanceGroup) Init(ctx context.Context, log hclog.Logger, settings pro
 
 	g.watchCtx, g.watchCancel = context.WithCancel(context.Background())
 	g.exhaustedUntil = map[Placement]time.Time{}
+	g.brokenDeletes = map[string]time.Time{}
+	g.warned = map[string]string{}
 	if g.now == nil {
 		g.now = time.Now
 	}
@@ -231,7 +228,7 @@ func (g *InstanceGroup) Update(ctx context.Context, update func(instance string,
 
 // deleteBroken удаляет ВМ, которая сама не вернётся, не чаще раза в
 // brokenDeleteRetry: пока облако её не убрало, Update видит её снова. Ошибка
-// только в лог — повторим на следующем цикле (например, при упоре в лимит
+// только в лог: повторим через brokenDeleteRetry (например, при упоре в лимит
 // активных операций).
 func (g *InstanceGroup) deleteBroken(ctx context.Context, instance yandexapi.Instance) {
 	now := g.now()
@@ -240,9 +237,6 @@ func (g *InstanceGroup) deleteBroken(ctx context.Context, instance yandexapi.Ins
 	if at, ok := g.brokenDeletes[instance.ID]; ok && now.Sub(at) < brokenDeleteRetry {
 		g.mu.Unlock()
 		return
-	}
-	if g.brokenDeletes == nil {
-		g.brokenDeletes = map[string]time.Time{}
 	}
 	g.brokenDeletes[instance.ID] = now
 	g.mu.Unlock()
@@ -260,9 +254,6 @@ func (g *InstanceGroup) warnUnrecognized(id, status string) {
 
 	if g.warned[id] == status {
 		return
-	}
-	if g.warned == nil {
-		g.warned = map[string]string{}
 	}
 	g.warned[id] = status
 
@@ -349,67 +340,6 @@ func (g *InstanceGroup) Increase(ctx context.Context, delta int) (int, error) {
 		g.fail(err)
 	}
 	return 0, err
-}
-
-// admit решает, сколько инстансов можно запросить сейчас: во время паузы —
-// ни одного, после неё — один пробный, пока какой-нибудь инстанс не поднимется.
-func (g *InstanceGroup) admit(delta int) (int, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	if g.failures == 0 {
-		return delta, nil
-	}
-
-	now := g.now()
-	if now.Before(g.retryAt) {
-		return 0, fmt.Errorf("backing off after %d failed attempts, next attempt in %s: %w",
-			g.failures, g.retryAt.Sub(now).Round(time.Second), g.lastErr)
-	}
-	if now.Before(g.probeUntil) {
-		return 0, nil
-	}
-
-	g.probeUntil = now.Add(backoffMax)
-	g.log.Info("requesting a probe instance after failures", "failures", g.failures)
-	return 1, nil
-}
-
-// fail считает отказ и откладывает следующую попытку. Отказы внутри уже идущей
-// паузы не считаются: пачка инстансов, упавших разом, — один отказ.
-func (g *InstanceGroup) fail(err error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	now := g.now()
-	if now.Before(g.retryAt) {
-		return
-	}
-
-	g.failures++
-	delay := backoffMax
-	if shift := g.failures - 1; shift < 16 {
-		delay = min(backoffMin<<shift, backoffMax)
-	}
-	g.retryAt = now.Add(delay)
-	g.probeUntil = time.Time{}
-	g.lastErr = err
-
-	g.log.Warn("instance creation failed, backing off", "failures", g.failures, "for", delay, "error", err)
-}
-
-// succeed снимает бэкоф: инстанс поднялся, облако снова выдаёт машины.
-func (g *InstanceGroup) succeed() {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	if g.failures > 0 {
-		g.log.Info("instance created, backoff reset", "failures", g.failures)
-	}
-	g.failures = 0
-	g.retryAt = time.Time{}
-	g.probeUntil = time.Time{}
-	g.lastErr = nil
 }
 
 func (g *InstanceGroup) resolveImage(ctx context.Context) (string, error) {
