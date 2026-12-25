@@ -47,6 +47,6 @@ cat > "$site/index.html" <<HTML
 <title>$name APT repository</title>
 <h1>$name APT repository</h1>
 <p>GitLab Runner fleeting plugin for Yandex Compute Cloud. Suite <code>$suite</code>, amd64 and arm64, any Debian or Ubuntu.</p>
-<p>See <a href="https://github.com/AlexeySetevoi/yandex-fleeting-plugin#установка">the README</a> for installation.</p>
+<p>See <a href="https://github.com/AlexeySetevoi/yandex-fleeting-plugin#деплой">the README</a> for installation.</p>
 HTML
 touch "$site/.nojekyll"
