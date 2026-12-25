@@ -1391,6 +1391,35 @@ func TestBackoffEndsWhenDeletedInstanceIsGone(t *testing.T) {
 	}
 }
 
+// ВМ, создание которой упало, может остаться в списке как ERROR. Её удаляет
+// Update, но квоту это не освобождает: пауза должна дожить до конца, иначе такие
+// ВМ создавались бы без остановки.
+func TestDeletedFailedCreateKeepsPause(t *testing.T) {
+	fake := &fakeCompute{opErr: func(yandexapi.CreateInstanceRequest) error { return errors.New("internal error") }}
+	g := validGroup()
+	initGroup(t, g, fake, provider.Settings{})
+
+	if succeeded, err := g.Increase(context.Background(), 1); err != nil || succeeded != 1 {
+		t.Fatalf("Increase() = %d, %v, want 1", succeeded, err)
+	}
+	g.watchers.Wait()
+
+	fake.instances[0].Status = yandexapi.StatusError
+	updateStates(t, g)
+	if len(fake.deleted) != 1 {
+		t.Fatalf("deleted = %v, want the failed instance", fake.deleted)
+	}
+	fake.instances = nil
+	updateStates(t, g)
+
+	if succeeded, err := g.Increase(context.Background(), 1); succeeded != 0 || err == nil {
+		t.Fatalf("Increase() = %d, %v, want backoff", succeeded, err)
+	}
+	if len(g.failedCreates) != 0 {
+		t.Fatalf("failedCreates = %v, want empty", g.failedCreates)
+	}
+}
+
 // Освободившаяся квота не добавляет вторую пробную ВМ к той, что создаётся.
 func TestDeletedInstanceKeepsProbeInFlight(t *testing.T) {
 	fake := &fakeCompute{create: func(yandexapi.CreateInstanceRequest) error { return errors.New("quota exceeded") }}

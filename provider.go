@@ -141,6 +141,9 @@ type InstanceGroup struct {
 	deleting map[string]time.Time
 	warned   map[string]string
 
+	// failedCreates — ВМ, создание которых упало: их удаление паузу не снимает
+	failedCreates map[string]struct{}
+
 	// Бэкоф: fleeting повторяет Increase каждые 2 с без паузы, и без неё
 	// каждая попытка — инстанс и диск, которые тут же откатываются.
 	// failures — отказы подряд, до retryAt в облако не ходим; пока не истёк
@@ -184,6 +187,7 @@ func (g *InstanceGroup) Init(ctx context.Context, log hclog.Logger, settings pro
 	g.accepted = map[string]struct{}{}
 	g.deleting = map[string]time.Time{}
 	g.warned = map[string]string{}
+	g.failedCreates = map[string]struct{}{}
 	if g.now == nil {
 		g.now = time.Now
 	}
@@ -282,7 +286,8 @@ func (g *InstanceGroup) warnUnrecognized(id, status string) {
 
 // forget чистит учёт: принятые ВМ, о которых Update уже сообщил, и те, которых
 // в каталоге больше нет. Если ушла удалённая нами ВМ, освободилась квота — пауза
-// больше не нужна. ВМ, которую после отказа откатило облако, её не снимает.
+// больше не нужна. ВМ, создание которой упало, её не снимает, даже если удаляли
+// её мы: иначе упавшие ВМ создавались бы одна за другой без паузы.
 func (g *InstanceGroup) forget(accepted []string, seen map[string]struct{}) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -293,7 +298,14 @@ func (g *InstanceGroup) forget(accepted []string, seen map[string]struct{}) {
 	for id := range g.deleting {
 		if _, ok := seen[id]; !ok {
 			delete(g.deleting, id)
-			g.endPause()
+			if _, failed := g.failedCreates[id]; !failed {
+				g.endPause()
+			}
+		}
+	}
+	for id := range g.failedCreates {
+		if _, ok := seen[id]; !ok {
+			delete(g.failedCreates, id)
 		}
 	}
 	for id := range g.warned {
@@ -497,6 +509,10 @@ func (g *InstanceGroup) watch(op yandexapi.CreateOperation, p Placement) {
 		}
 
 		g.log.Error("instance creation failed after the request was accepted", "id", op.InstanceID(), "zone", p.Zone, "platform_id", p.PlatformID, "cooldown", placementCooldown, "error", err)
+
+		g.mu.Lock()
+		g.failedCreates[op.InstanceID()] = struct{}{}
+		g.mu.Unlock()
 
 		g.deferPlacement(p)
 		if !g.tryNextPlacement() {
