@@ -5,6 +5,9 @@
 // что данные из ConnectInfo действительно пускают на машину. Подключается тем
 // же пакетом fleeting/connector, что и сам GitLab Runner.
 //
+// В конце удаляются все ВМ группы, поэтому -name не должен совпадать с группой
+// раннера; если в группе уже есть ВМ, тест не запускается.
+//
 // Запуск:
 //
 //	YC_SERVICE_ACCOUNT_KEY_FILE=key.json go run ./cmd/smoketest \
@@ -37,6 +40,7 @@ import (
 	"gitlab.com/gitlab-org/fleeting/fleeting/provider"
 
 	yandex "github.com/AlexeySetevoi/yandex-fleeting-plugin"
+	"github.com/AlexeySetevoi/yandex-fleeting-plugin/internal/yandexapi"
 )
 
 const accessCheckAttemptTimeout = 20 * time.Second
@@ -48,7 +52,7 @@ func main() {
 // run — отдельно от main, чтобы defer-ы (удаление созданной ВМ) отработали до
 // выхода из процесса.
 func run() int {
-	name := flag.String("name", "smoketest", "instance group name / instance name prefix")
+	name := flag.String("name", "smoketest", "instance group name / instance name prefix; every instance of the group is deleted at the end, so never use the name of a real runner group")
 	count := flag.Int("count", 1, "how many instances to request with a single Increase call")
 	folderID := flag.String("folder-id", "", "Yandex Cloud folder id (required)")
 	keyFile := flag.String("key-file", "", "service account authorized key file (or YC_SERVICE_ACCOUNT_KEY_FILE)")
@@ -137,6 +141,14 @@ func run() int {
 	}
 	logger.Info("initialized", "provider_id", info.ID, "max_size", info.MaxSize)
 
+	if err := checkGroupIsEmpty(ctx, g); err != nil {
+		logger.Error("refusing to run", "error", err)
+		if err := g.Shutdown(context.Background()); err != nil {
+			logger.Error("shutdown failed", "error", err)
+		}
+		return 1
+	}
+
 	increaseStarted := time.Now()
 	succeeded, err := g.Increase(ctx, *count)
 	logger.Info("increase returned", "requested", *count, "succeeded", succeeded, "took", time.Since(increaseStarted).Round(time.Millisecond).String())
@@ -215,6 +227,39 @@ func run() int {
 
 	logger.Info("ACCESS CHECK PASSED", "instances", len(ids))
 	return 0
+}
+
+// checkGroupIsEmpty не даёт запуститься на группе, в которой уже есть ВМ: в конце
+// тест удаляет всю группу. Список берётся напрямую из API, а не через Update —
+// тот сам удаляет остановленные и сломанные ВМ.
+func checkGroupIsEmpty(ctx context.Context, g *yandex.InstanceGroup) error {
+	// путь к ключу после Init учитывает и YC_SERVICE_ACCOUNT_KEY_FILE
+	client, err := yandexapi.NewSDKCompute(ctx, g.ServiceAccountKeyFile)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = client.Close(context.Background()) }()
+
+	instances, err := client.ListInstances(ctx, g.FolderID)
+	if err != nil {
+		return fmt.Errorf("could not list instances: %w", err)
+	}
+	return refuseExisting(instances, g.Name)
+}
+
+func refuseExisting(instances []yandexapi.Instance, group string) error {
+	var ids []string
+	for _, instance := range instances {
+		// тот же label, по которому свои ВМ узнаёт плагин
+		if instance.Labels["fleeting-group"] == group {
+			ids = append(ids, instance.ID)
+		}
+	}
+	if len(ids) > 0 {
+		return fmt.Errorf("group %q already has instances (%s) and the smoke test deletes the whole group at the end: "+
+			"use another -name, or delete them first if they were left by -keep", group, strings.Join(ids, ", "))
+	}
+	return nil
 }
 
 // groupInstances — все инстансы группы, какие сейчас видит Update.
