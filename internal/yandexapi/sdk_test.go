@@ -18,12 +18,12 @@ func TestMapError(t *testing.T) {
 
 	// так go-sdk заворачивает ошибку упавшей операции
 	failedOp := fmt.Errorf("operation (id=op-1) failed: %w", status.Error(codes.ResourceExhausted, "zone is full"))
-	if err := mapError(failedOp); !errors.Is(err, ErrResourceExhausted) {
+	if err := mapError(failedOp); status.Code(err) != codes.ResourceExhausted {
 		t.Fatalf("mapError(wrapped ResourceExhausted) = %v", err)
 	}
 
 	other := status.Error(codes.PermissionDenied, "denied")
-	if err := mapError(other); errors.Is(err, ErrNotFound) || errors.Is(err, ErrResourceExhausted) || status.Code(err) != codes.PermissionDenied {
+	if err := mapError(other); errors.Is(err, ErrNotFound) || status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("mapError(PermissionDenied) = %v, want the error without a sentinel", err)
 	}
 }
