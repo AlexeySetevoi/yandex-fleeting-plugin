@@ -156,6 +156,7 @@ func (g *InstanceGroup) Init(ctx context.Context, log hclog.Logger, settings pro
 	g.settings = settings
 	g.log = log.With("folder_id", g.FolderID, "name", g.Name)
 
+	g.setConnectorDefaults()
 	if err := g.validate(); err != nil {
 		return provider.ProviderInfo{}, err
 	}

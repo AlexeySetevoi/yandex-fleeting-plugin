@@ -95,6 +95,7 @@ serial-port-enable = "1"
 		t.Fatalf("decoded config:\n got %+v\nwant %+v", got, want)
 	}
 
+	got.setConnectorDefaults()
 	if err := got.validate(); err != nil {
 		t.Fatalf("validate() = %v", err)
 	}
@@ -216,8 +217,10 @@ func TestREADMEExamples(t *testing.T) {
 				g.settings.Protocol = provider.Protocol(protocol)
 			}
 			g.settings.UseStaticCredentials, _ = connector["use_static_credentials"].(bool)
+			g.settings.Password, _ = connector["password"].(string)
 		}
 
+		g.setConnectorDefaults()
 		if err := g.validate(); err != nil {
 			t.Errorf("README toml block #%d (name=%s) is not a valid config: %v", i+1, g.Name, err)
 		}
