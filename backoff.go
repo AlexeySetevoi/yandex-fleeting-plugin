@@ -57,6 +57,32 @@ func (g *InstanceGroup) fail(err error) {
 	g.log.Warn("instance creation failed, backing off", "failures", g.failures, "for", delay, "error", err)
 }
 
+// tryNextPlacement — после отказа одного размещения: если есть другое, которое
+// недавно не отказывало, пауза не нужна, и следующий Increase идёт сразу туда,
+// не дожидаясь исхода прежнего пробного инстанса.
+func (g *InstanceGroup) tryNextPlacement() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	now := g.now()
+	for _, p := range g.placements {
+		if !now.Before(g.exhaustedUntil[p]) {
+			g.probeUntil = time.Time{}
+			return true
+		}
+	}
+	return false
+}
+
+// endPause обрывает паузу; failures остаётся, так что следующий запрос — один
+// пробный инстанс. Вызывать под g.mu.
+func (g *InstanceGroup) endPause() {
+	if g.now().Before(g.retryAt) {
+		g.log.Info("deleted instance is gone, ending the pause early", "failures", g.failures)
+		g.retryAt = time.Time{}
+	}
+}
+
 // succeed снимает бэкоф: инстанс поднялся, облако снова выдаёт машины.
 func (g *InstanceGroup) succeed() {
 	g.mu.Lock()

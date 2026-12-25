@@ -354,8 +354,8 @@ func TestUpdateDeletesBrokenInstances(t *testing.T) {
 	// ВМ ушли — учёт по ним забыт
 	fake.instances = fake.instances[2:]
 	update()
-	if len(g.brokenDeletes) != 0 {
-		t.Fatalf("brokenDeletes = %v, want empty", g.brokenDeletes)
+	if len(g.deleting) != 0 {
+		t.Fatalf("deleting = %v, want empty", g.deleting)
 	}
 }
 
@@ -919,7 +919,6 @@ func TestAsyncExhaustionMovesPlacementToTheEnd(t *testing.T) {
 			t.Fatalf("Increase() = %d, %v", succeeded, err)
 		}
 		g.watchers.Wait()
-		skipBackoff(g)
 		return fake.created[len(fake.created)-1].Zone
 	}
 
@@ -1169,6 +1168,10 @@ func TestBackoffCountsAsyncBatchOnce(t *testing.T) {
 	if g.failures != 1 || !g.retryAt.Equal(now.Add(backoffMin)) {
 		t.Fatalf("failures = %d, retry in %s, want 1 and %s", g.failures, g.retryAt.Sub(now), backoffMin)
 	}
+
+	// облако откатило ВМ: квоту это не освобождает, пауза продолжается
+	fake.instances = nil
+	updateStates(t, g)
 	if succeeded, err := g.Increase(context.Background(), 1); succeeded != 0 || err == nil {
 		t.Fatalf("Increase() = %d, %v, want backoff", succeeded, err)
 	}
@@ -1249,6 +1252,194 @@ func TestBackoffProbeTimeout(t *testing.T) {
 	now = now.Add(time.Second)
 	if succeeded, _ := g.Increase(context.Background(), 1); succeeded != 1 {
 		t.Fatalf("Increase() after the probe timeout = %d, want a new probe", succeeded)
+	}
+}
+
+// Упала одна зона из двух — остальные здоровы, паузы нет: следующий запрос
+// сразу идёт в соседнюю.
+func TestBackoffNotOnOneFailedZone(t *testing.T) {
+	fake := &fakeCompute{
+		hold: make(chan struct{}), // чтобы вся пачка ушла в первую зону
+		opErr: func(req yandexapi.CreateInstanceRequest) error {
+			if req.Zone == "ru-central1-a" {
+				return errors.New("not enough resources in zone")
+			}
+			return nil
+		},
+	}
+	g := asyncPlacementsGroup()
+	initGroup(t, g, fake, provider.Settings{})
+
+	if succeeded, err := g.Increase(context.Background(), 3); err != nil || succeeded != 3 {
+		t.Fatalf("Increase() = %d, %v", succeeded, err)
+	}
+	close(fake.hold)
+	g.watchers.Wait()
+
+	if succeeded, err := g.Increase(context.Background(), 3); err != nil || succeeded != 3 {
+		t.Fatalf("Increase() after one zone failed = %d, %v, want 3", succeeded, err)
+	}
+	for _, req := range fake.created[3:] {
+		if req.Zone != "ru-central1-b" {
+			t.Fatalf("instance went to %s, want ru-central1-b", req.Zone)
+		}
+	}
+}
+
+// Упали операции во всех зонах — пауза, и пачка по-прежнему один отказ.
+func TestBackoffWhenEveryZoneFailsAsync(t *testing.T) {
+	fake := &fakeCompute{
+		hold:  make(chan struct{}),
+		opErr: func(yandexapi.CreateInstanceRequest) error { return errors.New("not enough resources in zone") },
+	}
+	g := threeZoneGroup(strategyRoundRobin)
+	initGroup(t, g, fake, provider.Settings{})
+
+	if succeeded, err := g.Increase(context.Background(), 6); err != nil || succeeded != 6 {
+		t.Fatalf("Increase() = %d, %v", succeeded, err)
+	}
+	close(fake.hold)
+	g.watchers.Wait()
+
+	if g.failures != 1 {
+		t.Fatalf("failures = %d, want 1", g.failures)
+	}
+	if succeeded, err := g.Increase(context.Background(), 1); succeeded != 0 || err == nil {
+		t.Fatalf("Increase() = %d, %v, want backoff", succeeded, err)
+	}
+}
+
+// Пробный инстанс упал, но есть здоровая зона: следующая проба — сразу туда.
+func TestBackoffFailedProbeMovesToNextPlacement(t *testing.T) {
+	fake := &fakeCompute{create: func(yandexapi.CreateInstanceRequest) error { return errors.New("quota exceeded") }}
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	g := asyncPlacementsGroup()
+	g.now = func() time.Time { return now }
+	initGroup(t, g, fake, provider.Settings{})
+
+	_, _ = g.Increase(context.Background(), 1)
+	now = now.Add(placementCooldown) // обе зоны снова в строю, но бэкоф ещё не снят
+
+	fake.create = nil
+	fake.opErr = func(yandexapi.CreateInstanceRequest) error { return errors.New("zone is down") }
+	for _, zone := range []string{"ru-central1-a", "ru-central1-b"} {
+		if succeeded, err := g.Increase(context.Background(), 3); err != nil || succeeded != 1 {
+			t.Fatalf("probe Increase() = %d, %v, want 1", succeeded, err)
+		}
+		g.watchers.Wait()
+		if got := fake.created[len(fake.created)-1].Zone; got != zone {
+			t.Fatalf("probe went to %s, want %s", got, zone)
+		}
+	}
+
+	if g.failures != 2 {
+		t.Fatalf("failures = %d, want 2: the pause resumes once every zone has failed", g.failures)
+	}
+}
+
+// Удалённая нами ВМ освободила квоту: пауза кончается, когда ВМ пропала из
+// списка, но следующий запрос — всё ещё один пробный.
+func TestBackoffEndsWhenDeletedInstanceIsGone(t *testing.T) {
+	labels := map[string]string{labelGroup: "runner"}
+	running := yandexapi.Instance{ID: "a", Status: yandexapi.StatusRunning, Labels: labels}
+	stopped := yandexapi.Instance{ID: "a", Status: yandexapi.StatusStopped, Labels: labels}
+
+	tests := []struct {
+		name     string
+		instance yandexapi.Instance
+		decrease bool
+		want     int // сколько ВМ запросит Increase, когда она пропадёт
+	}{
+		{name: "decrease", instance: running, decrease: true, want: 1},
+		{name: "broken", instance: stopped, want: 1},
+		// ВМ, которую откатило само облако, паузу не снимает
+		{name: "rolled back by the cloud", instance: running, want: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeCompute{
+				instances: []yandexapi.Instance{tt.instance},
+				create:    func(yandexapi.CreateInstanceRequest) error { return errors.New("quota exceeded") },
+			}
+			g := validGroup()
+			initGroup(t, g, fake, provider.Settings{})
+
+			if tt.decrease {
+				if _, err := g.Decrease(context.Background(), []string{"a"}); err != nil {
+					t.Fatalf("Decrease() = %v", err)
+				}
+			}
+			_, _ = g.Increase(context.Background(), 3)
+
+			// удаление только запрошено, квота ещё занята
+			updateStates(t, g)
+			if succeeded, err := g.Increase(context.Background(), 3); succeeded != 0 || err == nil {
+				t.Fatalf("Increase() before the instance is gone = %d, %v, want backoff", succeeded, err)
+			}
+
+			fake.instances, fake.create = nil, nil
+			fake.hold = make(chan struct{})
+			updateStates(t, g)
+			if succeeded, _ := g.Increase(context.Background(), 3); succeeded != tt.want {
+				t.Fatalf("Increase() after the instance is gone = %d, want %d", succeeded, tt.want)
+			}
+			if g.failures != 1 || len(g.deleting) != 0 {
+				t.Fatalf("failures = %d, deleting = %v, want 1 and empty", g.failures, g.deleting)
+			}
+		})
+	}
+}
+
+// Освободившаяся квота не добавляет вторую пробную ВМ к той, что создаётся.
+func TestDeletedInstanceKeepsProbeInFlight(t *testing.T) {
+	fake := &fakeCompute{create: func(yandexapi.CreateInstanceRequest) error { return errors.New("quota exceeded") }}
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	g := validGroup()
+	g.now = func() time.Time { return now }
+	initGroup(t, g, fake, provider.Settings{})
+
+	_, _ = g.Increase(context.Background(), 1)
+	now = now.Add(backoffMin)
+	fake.create, fake.hold = nil, make(chan struct{})
+	if succeeded, err := g.Increase(context.Background(), 3); err != nil || succeeded != 1 {
+		t.Fatalf("probe Increase() = %d, %v, want 1", succeeded, err)
+	}
+
+	if _, err := g.Decrease(context.Background(), []string{"never-seen"}); err != nil {
+		t.Fatalf("Decrease() = %v", err)
+	}
+	updateStates(t, g)
+	if succeeded, err := g.Increase(context.Background(), 3); err != nil || succeeded != 0 {
+		t.Fatalf("Increase() while probing = %d, %v, want 0", succeeded, err)
+	}
+	if len(g.deleting) != 0 {
+		t.Fatalf("deleting = %v, want empty", g.deleting)
+	}
+}
+
+// На отказ размещения — одна запись, с ошибкой и сроком.
+func TestPlacementFailureIsLoggedOnce(t *testing.T) {
+	fake := &fakeCompute{create: func(req yandexapi.CreateInstanceRequest) error {
+		if req.Zone == "ru-central1-a" {
+			return errors.New("zone is down")
+		}
+		return nil
+	}}
+	g := asyncPlacementsGroup()
+	initGroup(t, g, fake, provider.Settings{})
+	logs := captureLogs(g)
+
+	_, _ = g.Increase(context.Background(), 1)
+	g.watchers.Wait()
+
+	if n := strings.Count(logs.String(), "[WARN]"); n != 1 {
+		t.Fatalf("warnings = %d, want 1:\n%s", n, logs)
+	}
+	for _, want := range []string{"zone=ru-central1-a", `error="zone is down"`, "cooldown=10m0s"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("log does not mention %s:\n%s", want, logs)
+		}
 	}
 }
 
