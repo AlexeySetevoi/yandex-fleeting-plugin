@@ -10,6 +10,7 @@ import (
 	"math"
 	mrand "math/rand/v2"
 	"path"
+	"slices"
 	"sync"
 	"time"
 
@@ -119,7 +120,8 @@ type InstanceGroup struct {
 	sshKeysMetadata string
 
 	// За принятыми запросами на создание следят фоновые горутины: Increase
-	// их не ждёт, иначе встаёт весь цикл раннера (он однопоточный).
+	// их не ждёт, иначе встаёт весь цикл раннера (он однопоточный). Отмена
+	// watchCtx и watchers.Add — под mu: после Shutdown новых горутин нет.
 	watchCtx    context.Context
 	watchCancel context.CancelFunc
 	watchers    sync.WaitGroup
@@ -129,6 +131,9 @@ type InstanceGroup struct {
 	exhaustedUntil map[Placement]time.Time
 	// следующее стартовое размещение для round_robin
 	nextPlacement int
+
+	// accepted — id принятых ВМ, которых Update ещё не видел в списке
+	accepted map[string]struct{}
 
 	// brokenDeletes — когда Update последний раз удалял сломанную ВМ,
 	// warned — последний залогированный незнакомый статус; ключ — id инстанса
@@ -175,6 +180,7 @@ func (g *InstanceGroup) Init(ctx context.Context, log hclog.Logger, settings pro
 
 	g.watchCtx, g.watchCancel = context.WithCancel(context.Background())
 	g.exhaustedUntil = map[Placement]time.Time{}
+	g.accepted = map[string]struct{}{}
 	g.brokenDeletes = map[string]time.Time{}
 	g.warned = map[string]string{}
 	if g.now == nil {
@@ -195,6 +201,11 @@ func (g *InstanceGroup) Init(ctx context.Context, log hclog.Logger, settings pro
 // забывает без Decrease, и ВМ остаётся в каталоге навсегда. Поэтому сломанные
 // ВМ удаляем здесь сами, а незнакомый статус не пропускаем.
 func (g *InstanceGroup) Update(ctx context.Context, update func(instance string, state provider.State)) error {
+	// до List: ВМ, принятой после снимка списка, в нём и не должно быть
+	g.mu.Lock()
+	accepted := slices.Collect(maps.Keys(g.accepted))
+	g.mu.Unlock()
+
 	instances, err := g.client.ListInstances(ctx, g.FolderID)
 	if err != nil {
 		return fmt.Errorf("could not list instances: %w", err)
@@ -221,7 +232,15 @@ func (g *InstanceGroup) Update(ctx context.Context, update func(instance string,
 
 		update(instance.ID, state)
 	}
-	g.forgetUnseen(seen)
+	for _, id := range accepted {
+		if _, ok := seen[id]; !ok {
+			// ВМ откатилась раньше, чем мы её увидели. fleeting ждёт её id, и без
+			// него слот занят навсегда; один раз отдадим — дальше забудет сам
+			g.log.Warn("accepted instance is not in the list", "id", id)
+			update(id, provider.StateCreating)
+		}
+	}
+	g.forget(accepted, seen)
 
 	return nil
 }
@@ -260,11 +279,15 @@ func (g *InstanceGroup) warnUnrecognized(id, status string) {
 	g.log.Warn("unrecognized instance status, reporting as creating", "id", id, "status", status)
 }
 
-// forgetUnseen чистит учёт по ВМ, которых в каталоге больше нет.
-func (g *InstanceGroup) forgetUnseen(seen map[string]struct{}) {
+// forget чистит учёт: принятые ВМ, о которых Update уже сообщил, и те, которых
+// в каталоге больше нет.
+func (g *InstanceGroup) forget(accepted []string, seen map[string]struct{}) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
+	for _, id := range accepted {
+		delete(g.accepted, id)
+	}
 	for id := range g.brokenDeletes {
 		if _, ok := seen[id]; !ok {
 			delete(g.brokenDeletes, id)
@@ -453,7 +476,14 @@ func (g *InstanceGroup) orderedPlacements() []Placement {
 // откатывает само: инстанс пропадает из списка, и раннер запрашивает замену —
 // к тому моменту размещение уже в конце очереди, а Increase на паузе (см. fail).
 func (g *InstanceGroup) watch(op yandexapi.CreateOperation, p Placement) {
+	g.mu.Lock()
+	g.accepted[op.InstanceID()] = struct{}{}
+	if g.watchCtx.Err() != nil {
+		g.mu.Unlock()
+		return // плагин остановлен
+	}
 	g.watchers.Add(1)
+	g.mu.Unlock()
 
 	go func() {
 		defer g.watchers.Done()
@@ -562,7 +592,9 @@ func (g *InstanceGroup) Resume(_ context.Context, _ []string) ([]string, error) 
 
 func (g *InstanceGroup) Shutdown(ctx context.Context) error {
 	if g.watchCancel != nil {
+		g.mu.Lock()
 		g.watchCancel()
+		g.mu.Unlock()
 		g.watchers.Wait()
 	}
 

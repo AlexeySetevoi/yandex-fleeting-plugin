@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,11 +33,13 @@ type fakeCompute struct {
 	hold      chan struct{}
 	deleteErr map[string]error
 	listErr   error
+	onList    func() // зовётся, когда снимок списка уже снят
 	images    map[string]string
 
 	created      []yandexapi.CreateInstanceRequest
 	deleted      []string
 	imageLookups int
+	waits        atomic.Int32
 	closed       bool
 }
 
@@ -43,11 +47,13 @@ type fakeOperation struct {
 	instance yandexapi.Instance
 	err      error
 	hold     chan struct{}
+	waits    *atomic.Int32
 }
 
 func (o *fakeOperation) InstanceID() string { return o.instance.ID }
 
 func (o *fakeOperation) Wait(ctx context.Context) (*yandexapi.Instance, error) {
+	o.waits.Add(1)
 	if o.hold != nil {
 		select {
 		case <-o.hold:
@@ -66,8 +72,13 @@ func (o *fakeOperation) Wait(ctx context.Context) (*yandexapi.Instance, error) {
 
 func (f *fakeCompute) ListInstances(_ context.Context, _ string) ([]yandexapi.Instance, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.instances, f.listErr
+	instances, err, onList := f.instances, f.listErr, f.onList
+	f.mu.Unlock()
+
+	if onList != nil {
+		onList()
+	}
+	return instances, err
 }
 
 func (f *fakeCompute) GetInstance(_ context.Context, id string) (*yandexapi.Instance, error) {
@@ -101,7 +112,7 @@ func (f *fakeCompute) CreateInstance(_ context.Context, req yandexapi.CreateInst
 	}
 	f.instances = append(f.instances, instance)
 
-	op := &fakeOperation{instance: instance, hold: f.hold}
+	op := &fakeOperation{instance: instance, hold: f.hold, waits: &f.waits}
 	if f.opErr != nil {
 		op.err = f.opErr(req)
 	}
@@ -230,6 +241,66 @@ func TestUpdateFiltersByLabel(t *testing.T) {
 	}
 	if len(fake.deleted) != 1 || fake.deleted[0] != "f" {
 		t.Fatalf("deleted = %v, want [f]", fake.deleted)
+	}
+}
+
+func updateStates(t *testing.T, g *InstanceGroup) map[string]provider.State {
+	t.Helper()
+	got := map[string]provider.State{}
+	if err := g.Update(context.Background(), func(id string, state provider.State) { got[id] = state }); err != nil {
+		t.Fatalf("Update() = %v", err)
+	}
+	return got
+}
+
+// ВМ откатилась раньше, чем её увидел Update: fleeting ждёт её id вечно и при
+// max_instances = 1 больше ничего не закажет. Такую отдаём один раз.
+func TestUpdateReportsVanishedInstanceOnce(t *testing.T) {
+	fake := &fakeCompute{}
+	g := validGroup()
+	initGroup(t, g, fake, provider.Settings{})
+
+	if succeeded, err := g.Increase(context.Background(), 2); err != nil || succeeded != 2 {
+		t.Fatalf("Increase() = %d, %v", succeeded, err)
+	}
+	fake.instances = fake.instances[1:] // id-1 откатилась
+
+	// неудачный List ничего не забывает
+	fake.listErr = errors.New("unavailable")
+	if err := g.Update(context.Background(), func(string, provider.State) {}); err == nil {
+		t.Fatal("Update() = nil, want the list error")
+	}
+	fake.listErr = nil
+
+	want := map[string]provider.State{"id-1": provider.StateCreating, "id-2": provider.StateCreating}
+	if got := updateStates(t, g); !maps.Equal(got, want) {
+		t.Fatalf("Update() = %v, want %v", got, want)
+	}
+
+	fake.instances = nil
+	if got := updateStates(t, g); len(got) != 0 {
+		t.Fatalf("second Update() = %v, want both instances forgotten", got)
+	}
+}
+
+// ВМ, принятая уже после снимка списка, — не пропавшая: решаем на следующем Update.
+func TestUpdateIgnoresInstanceAcceptedDuringList(t *testing.T) {
+	fake := &fakeCompute{}
+	g := validGroup()
+	initGroup(t, g, fake, provider.Settings{})
+
+	fake.onList = func() {
+		if succeeded, err := g.Increase(context.Background(), 1); err != nil || succeeded != 1 {
+			t.Errorf("Increase() = %d, %v", succeeded, err)
+		}
+	}
+	if got := updateStates(t, g); len(got) != 0 {
+		t.Fatalf("Update() = %v, want nothing", got)
+	}
+
+	fake.onList, fake.instances = nil, nil
+	if got := updateStates(t, g); got["id-1"] != provider.StateCreating {
+		t.Fatalf("next Update() = %v, want id-1 creating", got)
 	}
 }
 
@@ -617,6 +688,34 @@ func TestShutdownClosesClient(t *testing.T) {
 	}
 	if !fake.closed {
 		t.Fatal("client was not closed")
+	}
+}
+
+// Принятое после остановки не отслеживается, а watchers.Add не гоняется с Wait.
+func TestShutdownDuringIncrease(t *testing.T) {
+	fake := &fakeCompute{}
+	g := validGroup()
+	initGroup(t, g, fake, provider.Settings{})
+	_ = g.Shutdown(context.Background())
+	if succeeded, err := g.Increase(context.Background(), 1); err != nil || succeeded != 1 {
+		t.Fatalf("Increase() = %d, %v", succeeded, err)
+	}
+	g.watchers.Wait()
+	if n := fake.waits.Load(); n != 0 {
+		t.Fatalf("operations watched after Shutdown = %d, want 0", n)
+	}
+
+	for range 200 {
+		g := validGroup()
+		initGroup(t, g, &fakeCompute{}, provider.Settings{})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = g.Increase(context.Background(), 20)
+		}()
+		_ = g.Shutdown(context.Background())
+		<-done
 	}
 }
 
