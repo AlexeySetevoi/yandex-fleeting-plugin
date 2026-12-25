@@ -90,7 +90,7 @@ type InstanceGroup struct {
 	GPUs         int     `json:"gpus"`
 
 	// ImageID и ImageFamily взаимоисключающие. Семейство ищется в
-	// ImageFolderID (по умолчанию standard-images) при каждом создании, так
+	// ImageFolderID (по умолчанию standard-images) при каждом Increase, так
 	// что новые сборки образа подхватываются без правки конфига.
 	ImageID       string `json:"image_id"`
 	ImageFamily   string `json:"image_family"`
@@ -297,6 +297,14 @@ func (g *InstanceGroup) Increase(ctx context.Context, delta int) (int, error) {
 		return 0, err
 	}
 
+	imageID, err := g.resolveImage(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			g.fail(err)
+		}
+		return 0, err
+	}
+
 	var (
 		mu        sync.Mutex
 		errs      []error
@@ -308,7 +316,7 @@ func (g *InstanceGroup) Increase(ctx context.Context, delta int) (int, error) {
 
 	for range delta {
 		eg.Go(func() error {
-			op, placement, err := g.createInstance(ctx)
+			op, placement, err := g.createInstance(ctx, imageID)
 
 			mu.Lock()
 			defer mu.Unlock()
@@ -404,20 +412,24 @@ func (g *InstanceGroup) succeed() {
 	g.lastErr = nil
 }
 
+func (g *InstanceGroup) resolveImage(ctx context.Context) (string, error) {
+	if g.ImageFamily == "" {
+		return g.ImageID, nil
+	}
+
+	id, err := g.client.LatestImageByFamily(ctx, g.ImageFolderID, g.ImageFamily)
+	if err != nil {
+		return "", fmt.Errorf("could not resolve image family %s/%s: %w", g.ImageFolderID, g.ImageFamily, err)
+	}
+	return id, nil
+}
+
 // createInstance перебирает варианты размещения по порядку и переходит к
 // следующему при любой ошибке: авария зоны приходит под разными кодами
 // (ResourceExhausted, Unavailable, FailedPrecondition "Zone is down",
 // PermissionDenied на подсеть), по коду её от ошибки конфигурации не отличить.
 // Ошибка конфигурации повторится во всех вариантах и вернётся вместе с ними.
-func (g *InstanceGroup) createInstance(ctx context.Context) (yandexapi.CreateOperation, Placement, error) {
-	imageID := g.ImageID
-	if g.ImageFamily != "" {
-		var err error
-		if imageID, err = g.client.LatestImageByFamily(ctx, g.ImageFolderID, g.ImageFamily); err != nil {
-			return nil, Placement{}, fmt.Errorf("could not resolve image family %s/%s: %w", g.ImageFolderID, g.ImageFamily, err)
-		}
-	}
-
+func (g *InstanceGroup) createInstance(ctx context.Context, imageID string) (yandexapi.CreateOperation, Placement, error) {
 	var errs []error
 
 	candidates := g.orderedPlacements()
