@@ -38,6 +38,10 @@ type fakeCloud struct {
 	createErr    error
 	operationErr error
 	pendingPolls int
+	// pollErrs — ошибки самих опросов, по одной на опрос; createDone — операция
+	// завершена уже в ответе на Create.
+	pollErrs   []error
+	createDone bool
 
 	listRequests   []*compute.ListInstancesRequest
 	createRequests []*compute.CreateInstanceRequest
@@ -92,7 +96,7 @@ func (f *fakeCloud) Create(_ context.Context, req *compute.CreateInstanceRequest
 		return nil, f.createErr
 	}
 
-	return f.createOperation(false), nil
+	return f.createOperation(f.createDone), nil
 }
 
 // createOperation собирает операцию создания; вызывать под f.mu.
@@ -176,6 +180,11 @@ func (s operationService) Get(_ context.Context, req *operation.GetOperationRequ
 	}
 
 	f.polls++
+	if len(f.pollErrs) > 0 {
+		err := f.pollErrs[0]
+		f.pollErrs = f.pollErrs[1:]
+		return nil, err
+	}
 	return f.createOperation(f.polls > f.pendingPolls), nil
 }
 

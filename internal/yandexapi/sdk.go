@@ -11,6 +11,7 @@ import (
 	"github.com/yandex-cloud/go-sdk/v2/credentials"
 	sdkop "github.com/yandex-cloud/go-sdk/v2/pkg/operation"
 	"github.com/yandex-cloud/go-sdk/v2/pkg/options"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -144,6 +145,26 @@ func (o *sdkCreateOperation) InstanceID() string {
 }
 
 func (o *sdkCreateOperation) Wait(ctx context.Context) (*Instance, error) {
+	// WaitInterval сдаётся на первой же ошибке опроса, и сетевой сбой выглядел
+	// бы отказом зоны при живой VM. Срока у повторов нет: пока API лежит,
+	// плагин всё равно ничего не может, а ожидание прервёт отмена ctx.
+	poll := func(ctx context.Context, _ string, opts ...grpc.CallOption) (sdkop.YCOperation, error) {
+		if err := o.op.PollOnce(ctx, opts...); err != nil && !isTransient(err) {
+			return nil, err
+		}
+		return o.op.Proto(), nil
+	}
+	if _, err := sdkop.PollUntilDone(ctx, o.op.ID(), poll, o.pollInterval); err != nil {
+		return nil, mapError(err)
+	}
+
+	// Ошибку операции достаём сами: у завершённой операции SDK вместо неё
+	// сообщает о неподходящем типе ответа.
+	if err := sdkop.Error(o.op.Proto()); err != nil {
+		return nil, mapError(fmt.Errorf("operation (id=%s) failed: %w", o.op.ID(), err))
+	}
+
+	// операция завершена: запросов больше нет, только разбор ответа
 	instance, err := o.op.WaitInterval(ctx, o.pollInterval)
 	if err != nil {
 		return nil, mapError(err)
@@ -151,6 +172,19 @@ func (o *sdkCreateOperation) Wait(ctx context.Context) (*Instance, error) {
 
 	result := fromProto(instance)
 	return &result, nil
+}
+
+// isTransient — сбой самого опроса, который ничего не говорит о судьбе операции.
+func isTransient(err error) bool {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.Internal, codes.DeadlineExceeded, codes.ResourceExhausted:
+		return true
+	case codes.Unauthenticated:
+		// SDK прячет под этим кодом любую неудачу с IAM-токеном, включая таймаут
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *sdkCompute) DeleteInstance(ctx context.Context, id string) error {
