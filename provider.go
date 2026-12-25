@@ -135,10 +135,11 @@ type InstanceGroup struct {
 	// accepted — id принятых ВМ, которых Update ещё не видел в списке
 	accepted map[string]struct{}
 
-	// brokenDeletes — когда Update последний раз удалял сломанную ВМ,
-	// warned — последний залогированный незнакомый статус; ключ — id инстанса
-	brokenDeletes map[string]time.Time
-	warned        map[string]string
+	// deleting — ВМ, удаление которых мы запросили, и когда Update последний
+	// раз удалял такую как сломанную (ноль — удалял только Decrease); warned —
+	// последний залогированный незнакомый статус; ключ — id инстанса
+	deleting map[string]time.Time
+	warned   map[string]string
 
 	// Бэкоф: fleeting повторяет Increase каждые 2 с без паузы, и без неё
 	// каждая попытка — инстанс и диск, которые тут же откатываются.
@@ -181,7 +182,7 @@ func (g *InstanceGroup) Init(ctx context.Context, log hclog.Logger, settings pro
 	g.watchCtx, g.watchCancel = context.WithCancel(context.Background())
 	g.exhaustedUntil = map[Placement]time.Time{}
 	g.accepted = map[string]struct{}{}
-	g.brokenDeletes = map[string]time.Time{}
+	g.deleting = map[string]time.Time{}
 	g.warned = map[string]string{}
 	if g.now == nil {
 		g.now = time.Now
@@ -253,11 +254,11 @@ func (g *InstanceGroup) deleteBroken(ctx context.Context, instance yandexapi.Ins
 	now := g.now()
 
 	g.mu.Lock()
-	if at, ok := g.brokenDeletes[instance.ID]; ok && now.Sub(at) < brokenDeleteRetry {
+	if at, ok := g.deleting[instance.ID]; ok && now.Sub(at) < brokenDeleteRetry {
 		g.mu.Unlock()
 		return
 	}
-	g.brokenDeletes[instance.ID] = now
+	g.deleting[instance.ID] = now
 	g.mu.Unlock()
 
 	g.log.Warn("instance is broken, deleting", "id", instance.ID, "instance_name", instance.Name, "status", instance.Status)
@@ -280,7 +281,8 @@ func (g *InstanceGroup) warnUnrecognized(id, status string) {
 }
 
 // forget чистит учёт: принятые ВМ, о которых Update уже сообщил, и те, которых
-// в каталоге больше нет.
+// в каталоге больше нет. Если ушла удалённая нами ВМ, освободилась квота — пауза
+// больше не нужна. ВМ, которую после отказа откатило облако, её не снимает.
 func (g *InstanceGroup) forget(accepted []string, seen map[string]struct{}) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -288,9 +290,10 @@ func (g *InstanceGroup) forget(accepted []string, seen map[string]struct{}) {
 	for _, id := range accepted {
 		delete(g.accepted, id)
 	}
-	for id := range g.brokenDeletes {
+	for id := range g.deleting {
 		if _, ok := seen[id]; !ok {
-			delete(g.brokenDeletes, id)
+			delete(g.deleting, id)
+			g.endPause()
 		}
 	}
 	for id := range g.warned {
@@ -385,8 +388,7 @@ func (g *InstanceGroup) resolveImage(ctx context.Context) (string, error) {
 func (g *InstanceGroup) createInstance(ctx context.Context, imageID string) (yandexapi.CreateOperation, Placement, error) {
 	var errs []error
 
-	candidates := g.orderedPlacements()
-	for i, p := range candidates {
+	for _, p := range g.orderedPlacements() {
 		op, err := g.client.CreateInstance(ctx, yandexapi.CreateInstanceRequest{
 			FolderID: g.FolderID,
 			// имя новое на каждую попытку, чтобы не упереться в уникальность
@@ -419,10 +421,7 @@ func (g *InstanceGroup) createInstance(ctx context.Context, imageID string) (yan
 			break
 		}
 		g.deferPlacement(p)
-
-		if i < len(candidates)-1 {
-			g.log.Warn("placement failed, trying next placement", "zone", p.Zone, "platform_id", p.PlatformID, "error", err)
-		}
+		g.log.Warn("placement failed", "zone", p.Zone, "platform_id", p.PlatformID, "cooldown", placementCooldown, "error", err)
 	}
 
 	return nil, Placement{}, fmt.Errorf("could not create instance: %w", errors.Join(errs...))
@@ -432,10 +431,8 @@ func (g *InstanceGroup) createInstance(ctx context.Context, imageID string) (yan
 // placementCooldown.
 func (g *InstanceGroup) deferPlacement(p Placement) {
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	g.exhaustedUntil[p] = g.now().Add(placementCooldown)
-	g.mu.Unlock()
-
-	g.log.Warn("placement moved to the end of the list", "zone", p.Zone, "platform_id", p.PlatformID, "for", placementCooldown)
 }
 
 // orderedPlacements — размещения по кругу от стартового (см. PlacementStrategy),
@@ -472,9 +469,10 @@ func (g *InstanceGroup) orderedPlacements() []Placement {
 	return append(ordered, exhausted...)
 }
 
-// watch дожидается операции создания в фоне. Упавшую операцию облако
-// откатывает само: инстанс пропадает из списка, и раннер запрашивает замену —
-// к тому моменту размещение уже в конце очереди, а Increase на паузе (см. fail).
+// watch берёт принятую ВМ на учёт и дожидается операции создания в фоне.
+// Упавшую операцию облако откатывает само: инстанс пропадает из списка, и раннер
+// запрашивает замену — к тому моменту размещение уже в конце очереди, а если
+// недавно отказали все, то Increase на паузе (см. fail).
 func (g *InstanceGroup) watch(op yandexapi.CreateOperation, p Placement) {
 	g.mu.Lock()
 	g.accepted[op.InstanceID()] = struct{}{}
@@ -498,10 +496,12 @@ func (g *InstanceGroup) watch(op yandexapi.CreateOperation, p Placement) {
 			return // плагин останавливается, операция здесь ни при чём
 		}
 
-		g.log.Error("instance creation failed after the request was accepted", "id", op.InstanceID(), "zone", p.Zone, "platform_id", p.PlatformID, "error", err)
+		g.log.Error("instance creation failed after the request was accepted", "id", op.InstanceID(), "zone", p.Zone, "platform_id", p.PlatformID, "cooldown", placementCooldown, "error", err)
 
 		g.deferPlacement(p)
-		g.fail(fmt.Errorf("zone %s platform %s: %w", p.Zone, p.PlatformID, err))
+		if !g.tryNextPlacement() {
+			g.fail(fmt.Errorf("zone %s platform %s: %w", p.Zone, p.PlatformID, err))
+		}
 	}()
 }
 
@@ -550,6 +550,10 @@ func (g *InstanceGroup) Decrease(ctx context.Context, instances []string) ([]str
 		}
 
 		deleted = append(deleted, id)
+
+		g.mu.Lock()
+		g.deleting[id] = time.Time{}
+		g.mu.Unlock()
 	}
 
 	err := errors.Join(errs...)
