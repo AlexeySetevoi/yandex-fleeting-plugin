@@ -5,9 +5,9 @@ go 1.26.12
 require (
 	github.com/BurntSushi/toml v1.6.0
 	github.com/hashicorp/go-hclog v1.6.3
-	github.com/yandex-cloud/go-genproto v0.152.0
+	github.com/yandex-cloud/go-genproto v0.154.0
 	github.com/yandex-cloud/go-sdk/services/compute v1.0.122
-	github.com/yandex-cloud/go-sdk/v2 v2.199.0
+	github.com/yandex-cloud/go-sdk/v2 v2.202.0
 	gitlab.com/gitlab-org/fleeting/fleeting v0.0.0-20261217143403-5648e117fd45
 	golang.org/x/crypto v0.62.0
 	golang.org/x/sync v0.25.0
