@@ -114,6 +114,9 @@ func (f *fakeCloud) createOperation(done bool) *operation.Operation {
 	}
 
 	if f.operationErr != nil {
+		if f.polls > 0 {
+			op.Metadata = nil // в результате опроса metadata может и не быть
+		}
 		op.Result = &operation.Operation_Error{Error: status.Convert(f.operationErr).Proto()}
 		return op
 	}
