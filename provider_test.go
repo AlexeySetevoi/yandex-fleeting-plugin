@@ -288,6 +288,41 @@ func TestUpdateDeletesBrokenInstances(t *testing.T) {
 	}
 }
 
+// О незнакомом статусе пишем один раз и ещё раз, когда он сменится.
+func TestUpdateWarnsAboutUnrecognizedStatusOnce(t *testing.T) {
+	labels := map[string]string{labelGroup: "runner"}
+	fake := &fakeCompute{}
+	g := validGroup()
+	initGroup(t, g, fake, provider.Settings{})
+	logs := captureLogs(g)
+
+	for i, step := range []struct {
+		status string // пусто — ВМ нет в списке
+		warned bool
+	}{
+		{status: "NEW_1", warned: true},
+		{status: "NEW_1"},
+		{status: "NEW_2", warned: true},
+		{status: "NEW_2"},
+		{},
+	} {
+		fake.instances = nil
+		if step.status != "" {
+			fake.instances = []yandexapi.Instance{{ID: "a", Status: step.status, Labels: labels}}
+		}
+		logs.Reset()
+		if err := g.Update(context.Background(), func(string, provider.State) {}); err != nil {
+			t.Fatalf("Update() = %v", err)
+		}
+		if got := strings.Contains(logs.String(), "status="+step.status); got != step.warned {
+			t.Fatalf("step %d: warned = %v, want %v:\n%s", i, got, step.warned, logs)
+		}
+	}
+	if len(g.warned) != 0 {
+		t.Fatalf("warned = %v, want empty once the instance is gone", g.warned)
+	}
+}
+
 func TestIncreaseRequest(t *testing.T) {
 	fake := &fakeCompute{images: map[string]string{"standard-images/ubuntu-2404-lts": "image-latest"}}
 
