@@ -38,6 +38,12 @@ type fakeCloud struct {
 	createErr    error
 	operationErr error
 	pendingPolls int
+	// pollErrs — ошибки самих опросов, по одной на опрос; createDone — операция
+	// завершена уже в ответе на Create.
+	pollErrs   []error
+	createDone bool
+	// hangs — сколько следующих запросов любого типа останутся без ответа
+	hangs int
 
 	listRequests   []*compute.ListInstancesRequest
 	createRequests []*compute.CreateInstanceRequest
@@ -92,7 +98,7 @@ func (f *fakeCloud) Create(_ context.Context, req *compute.CreateInstanceRequest
 		return nil, f.createErr
 	}
 
-	return f.createOperation(false), nil
+	return f.createOperation(f.createDone), nil
 }
 
 // createOperation собирает операцию создания; вызывать под f.mu.
@@ -176,6 +182,11 @@ func (s operationService) Get(_ context.Context, req *operation.GetOperationRequ
 	}
 
 	f.polls++
+	if len(f.pollErrs) > 0 {
+		err := f.pollErrs[0]
+		f.pollErrs = f.pollErrs[1:]
+		return nil, err
+	}
 	return f.createOperation(f.polls > f.pendingPolls), nil
 }
 
@@ -211,7 +222,7 @@ func (s instanceService) Delete(ctx context.Context, req *compute.DeleteInstance
 
 // newTestCompute поднимает fakeCloud на localhost и возвращает sdkCompute,
 // собранный тем же newSDKCompute, что и в бою, но смотрящий на этот сервер.
-func newTestCompute(t *testing.T, cloud *fakeCloud) *sdkCompute {
+func newTestCompute(t *testing.T, cloud *fakeCloud, opts ...options.Option) *sdkCompute {
 	t.Helper()
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -224,7 +235,15 @@ func newTestCompute(t *testing.T, cloud *fakeCloud) *sdkCompute {
 			md, _ := metadata.FromIncomingContext(ctx)
 			cloud.mu.Lock()
 			cloud.authorization = append(cloud.authorization, md.Get("authorization")...)
+			hang := cloud.hangs > 0
+			if hang {
+				cloud.hangs--
+			}
 			cloud.mu.Unlock()
+			if hang {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
 			return handler(ctx, req)
 		},
 	))
@@ -238,13 +257,13 @@ func newTestCompute(t *testing.T, cloud *fakeCloud) *sdkCompute {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
 
-	client, err := newSDKCompute(ctx,
+	client, err := newSDKCompute(ctx, append([]options.Option{
 		options.WithCredentials(credentials.IAMToken("test-token")),
 		options.WithEndpointsResolver(endpoints.NewSingleEndpointResolver(
 			listener.Addr().String(),
 			grpc.WithTransportCredentials(insecure.NewCredentials()),
 		)),
-	)
+	}, opts...)...)
 	if err != nil {
 		t.Fatalf("newSDKCompute() = %v", err)
 	}

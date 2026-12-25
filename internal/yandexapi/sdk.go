@@ -11,6 +11,7 @@ import (
 	"github.com/yandex-cloud/go-sdk/v2/credentials"
 	sdkop "github.com/yandex-cloud/go-sdk/v2/pkg/operation"
 	"github.com/yandex-cloud/go-sdk/v2/pkg/options"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -19,6 +20,8 @@ const (
 	listPageSize = 1000
 	// как часто опрашиваем операцию создания
 	operationPollInterval = time.Second
+	// предел одного запроса вместе с получением IAM-токена
+	defaultCallTimeout = time.Minute
 )
 
 type sdkCompute struct {
@@ -28,6 +31,7 @@ type sdkCompute struct {
 
 	pageSize     int64
 	pollInterval sdkop.PollIntervalFunc
+	callTimeout  time.Duration
 }
 
 // NewSDKCompute: keyFile — authorized key сервисного аккаунта; пустой — берём
@@ -45,18 +49,33 @@ func NewSDKCompute(ctx context.Context, keyFile string) (Compute, error) {
 }
 
 func newSDKCompute(ctx context.Context, opts ...options.Option) (*sdkCompute, error) {
+	c := &sdkCompute{
+		pageSize:     listPageSize,
+		pollInterval: func(int) time.Duration { return operationPollInterval },
+		callTimeout:  defaultCallTimeout,
+	}
+
+	// Именно WithUnaryInterceptor, а не WithChainUnaryInterceptor: он выполняется
+	// раньше перехватчика SDK, который получает IAM-токен, и ограничивает и его.
+	opts = append(opts, options.WithCustomDialOptions(grpc.WithUnaryInterceptor(c.limitCall)))
+
 	sdk, err := ycsdk.Build(ctx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("could not build yandex cloud sdk: %w", err)
 	}
 
-	return &sdkCompute{
-		sdk:          sdk,
-		instances:    computesdk.NewInstanceClient(sdk),
-		images:       computesdk.NewImageClient(sdk),
-		pageSize:     listPageSize,
-		pollInterval: func(int) time.Duration { return operationPollInterval },
-	}, nil
+	c.sdk = sdk
+	c.instances = computesdk.NewInstanceClient(sdk)
+	c.images = computesdk.NewImageClient(sdk)
+	return c, nil
+}
+
+// limitCall ограничивает каждый запрос по времени: раннер ходит в плагин из
+// одного потока, и зависший запрос остановил бы его целиком.
+func (c *sdkCompute) limitCall(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	ctx, cancel := context.WithTimeout(ctx, c.callTimeout)
+	defer cancel()
+	return invoker(ctx, method, req, reply, conn, opts...)
 }
 
 func (c *sdkCompute) ListInstances(ctx context.Context, folderID string) ([]Instance, error) {
@@ -144,6 +163,26 @@ func (o *sdkCreateOperation) InstanceID() string {
 }
 
 func (o *sdkCreateOperation) Wait(ctx context.Context) (*Instance, error) {
+	// WaitInterval сдаётся на первой же ошибке опроса, и сетевой сбой выглядел
+	// бы отказом зоны при живой VM. Срока у повторов нет: пока API лежит,
+	// плагин всё равно ничего не может, а ожидание прервёт отмена ctx.
+	poll := func(ctx context.Context, _ string, opts ...grpc.CallOption) (sdkop.YCOperation, error) {
+		if err := o.op.PollOnce(ctx, opts...); err != nil && !isTransient(err) {
+			return nil, err
+		}
+		return o.op.Proto(), nil
+	}
+	if _, err := sdkop.PollUntilDone(ctx, o.op.ID(), poll, o.pollInterval); err != nil {
+		return nil, mapError(err)
+	}
+
+	// Ошибку операции достаём сами: у завершённой операции SDK вместо неё
+	// сообщает о неподходящем типе ответа.
+	if err := sdkop.Error(o.op.Proto()); err != nil {
+		return nil, mapError(fmt.Errorf("operation (id=%s) failed: %w", o.op.ID(), err))
+	}
+
+	// операция завершена: запросов больше нет, только разбор ответа
 	instance, err := o.op.WaitInterval(ctx, o.pollInterval)
 	if err != nil {
 		return nil, mapError(err)
@@ -151,6 +190,19 @@ func (o *sdkCreateOperation) Wait(ctx context.Context) (*Instance, error) {
 
 	result := fromProto(instance)
 	return &result, nil
+}
+
+// isTransient — сбой самого опроса, который ничего не говорит о судьбе операции.
+func isTransient(err error) bool {
+	switch status.Code(err) {
+	case codes.Unavailable, codes.Internal, codes.DeadlineExceeded, codes.ResourceExhausted:
+		return true
+	case codes.Unauthenticated:
+		// SDK прячет под этим кодом любую неудачу с IAM-токеном, включая таймаут
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *sdkCompute) DeleteInstance(ctx context.Context, id string) error {
