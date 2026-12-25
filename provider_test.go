@@ -1,6 +1,7 @@
 package yandex
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -159,6 +160,13 @@ func initGroup(t *testing.T, g *InstanceGroup, fake *fakeCompute, settings provi
 	}
 	// гасит фоновые горутины watch, чтобы они не переживали тест
 	t.Cleanup(func() { _ = g.Shutdown(context.Background()) })
+}
+
+// captureLogs — чтение только после g.watchers.Wait().
+func captureLogs(g *InstanceGroup) *bytes.Buffer {
+	logs := &bytes.Buffer{}
+	g.log = hclog.New(&hclog.LoggerOptions{Output: logs})
+	return logs
 }
 
 func TestInitProviderInfo(t *testing.T) {
@@ -444,27 +452,32 @@ func TestIncreaseFallbackOnZoneDown(t *testing.T) {
 	}
 }
 
-func TestIncreasePartialSuccess(t *testing.T) {
+// failEverySecond — облако принимает запросы через один.
+func failEverySecond() func(yandexapi.CreateInstanceRequest) error {
 	var calls int
-	fake := &fakeCompute{}
-	// create вызывается под мьютексом фейка
-	fake.create = func(yandexapi.CreateInstanceRequest) error {
+	// вызывается под мьютексом фейка
+	return func(yandexapi.CreateInstanceRequest) error {
 		calls++
 		if calls%2 == 0 {
 			return errors.New("quota")
 		}
 		return nil
 	}
+}
 
+func TestIncreasePartialSuccess(t *testing.T) {
+	fake := &fakeCompute{create: failEverySecond()}
 	g := validGroup()
 	initGroup(t, g, fake, provider.Settings{})
+	logs := captureLogs(g)
 
 	succeeded, err := g.Increase(context.Background(), 8)
-	if succeeded != 4 {
-		t.Fatalf("Increase() succeeded = %d, want 4", succeeded)
+	if err != nil || succeeded != 4 {
+		t.Fatalf("Increase() = %d, %v, want 4 and no error", succeeded, err)
 	}
-	if err == nil || !strings.Contains(err.Error(), "quota") {
-		t.Fatalf("Increase() error = %v", err)
+	g.watchers.Wait()
+	if !strings.Contains(logs.String(), "quota") {
+		t.Fatalf("the refusals are not in the log:\n%s", logs)
 	}
 }
 
@@ -492,12 +505,21 @@ func TestDecrease(t *testing.T) {
 	g := validGroup()
 	initGroup(t, g, fake, provider.Settings{})
 
+	logs := captureLogs(g)
+
 	deleted, err := g.Decrease(context.Background(), []string{"ok", "gone", "broken"})
-	if err == nil || !strings.Contains(err.Error(), "broken") {
-		t.Fatalf("Decrease() error = %v", err)
+	if err != nil {
+		t.Fatalf("Decrease() = %v, want the error only in the log", err)
 	}
-	if len(deleted) != 2 || deleted[0] != "ok" || deleted[1] != "gone" {
+	if !strings.Contains(logs.String(), "could not delete instance broken: internal error") {
+		t.Fatalf("the failed deletion is not in the log:\n%s", logs)
+	}
+	if !slices.Equal(deleted, []string{"ok", "gone"}) {
 		t.Fatalf("Decrease() deleted = %v", deleted)
+	}
+
+	if deleted, err := g.Decrease(context.Background(), []string{"broken"}); err == nil || len(deleted) != 0 {
+		t.Fatalf("Decrease() = %v, %v, want an error when nothing was deleted", deleted, err)
 	}
 }
 
@@ -1090,15 +1112,7 @@ func TestBackoffProbeTimeout(t *testing.T) {
 
 // Частичный успех и отменённый запрос раннера паузу не включают.
 func TestBackoffNotOnPartialSuccessOrCancel(t *testing.T) {
-	var calls int
-	fake := &fakeCompute{}
-	fake.create = func(yandexapi.CreateInstanceRequest) error {
-		calls++
-		if calls%2 == 0 {
-			return errors.New("quota")
-		}
-		return nil
-	}
+	fake := &fakeCompute{create: failEverySecond()}
 	g := validGroup()
 	initGroup(t, g, fake, provider.Settings{})
 
