@@ -288,9 +288,9 @@ func (g *InstanceGroup) forgetUnseen(seen map[string]struct{}) {
 
 // Increase возвращается, как только облако приняло запросы: инстанс с этого
 // момента виден в Update как creating. Ошибки квоты, прав и конфигурации
-// приходят сразу и попадают в ответ; то, что выясняется позже (нехватка
-// ресурсов зоны), ловит watch. Если отказали все запросы, следующие ждут
-// паузы (см. admit).
+// приходят сразу: в ответ, а если часть запросов принята — в лог; то, что
+// выясняется позже (нехватка ресурсов зоны), ловит watch. Если отказали все
+// запросы, следующие ждут паузы (см. admit).
 func (g *InstanceGroup) Increase(ctx context.Context, delta int) (int, error) {
 	delta, err := g.admit(delta)
 	if delta == 0 {
@@ -327,12 +327,20 @@ func (g *InstanceGroup) Increase(ctx context.Context, delta int) (int, error) {
 	_ = eg.Wait()
 
 	err = errors.Join(errs...)
-	// отменённый запрос раннера — не отказ облака
-	if succeeded == 0 && ctx.Err() == nil {
-		g.fail(err)
+	if succeeded > 0 {
+		// gRPC вместе с ошибкой ответ не передаёт: раннер увидел бы 0 принятых
+		// и заказал бы всю пачку ещё раз
+		if err != nil {
+			g.log.Error("some instances were not requested", "succeeded", succeeded, "requested", delta, "error", err)
+		}
+		return succeeded, nil
 	}
 
-	return succeeded, err
+	// отменённый запрос раннера — не отказ облака
+	if ctx.Err() == nil {
+		g.fail(err)
+	}
+	return 0, err
 }
 
 // admit решает, сколько инстансов можно запросить сейчас: во время паузы —
@@ -572,7 +580,15 @@ func (g *InstanceGroup) Decrease(ctx context.Context, instances []string) ([]str
 		deleted = append(deleted, id)
 	}
 
-	return deleted, errors.Join(errs...)
+	err := errors.Join(errs...)
+	if len(deleted) > 0 {
+		// как в Increase: с ошибкой раннер не узнал бы об удалённых
+		if err != nil {
+			g.log.Error("some instances were not deleted", "error", err)
+		}
+		return deleted, nil
+	}
+	return nil, err
 }
 
 func (g *InstanceGroup) ConnectInfo(ctx context.Context, id string) (provider.ConnectInfo, error) {
