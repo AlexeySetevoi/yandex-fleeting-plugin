@@ -33,9 +33,10 @@ type fakeCompute struct {
 	listErr   error
 	images    map[string]string
 
-	created []yandexapi.CreateInstanceRequest
-	deleted []string
-	closed  bool
+	created      []yandexapi.CreateInstanceRequest
+	deleted      []string
+	imageLookups int
+	closed       bool
 }
 
 type fakeOperation struct {
@@ -122,6 +123,7 @@ func (f *fakeCompute) LatestImageByFamily(_ context.Context, folderID, family st
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	f.imageLookups++
 	id, ok := f.images[folderID+"/"+family]
 	if !ok {
 		return "", fmt.Errorf("%w: image family %s/%s", yandexapi.ErrNotFound, folderID, family)
@@ -300,9 +302,12 @@ func TestIncreaseRequest(t *testing.T) {
 	g.UserData = "#cloud-config\n"
 	initGroup(t, g, fake, provider.Settings{})
 
-	succeeded, err := g.Increase(context.Background(), 1)
-	if err != nil || succeeded != 1 {
+	succeeded, err := g.Increase(context.Background(), 3)
+	if err != nil || succeeded != 3 {
 		t.Fatalf("Increase() = %d, %v", succeeded, err)
+	}
+	if fake.imageLookups != 1 {
+		t.Fatalf("image lookups = %d, want one per Increase", fake.imageLookups)
 	}
 
 	req := fake.created[0]
@@ -494,6 +499,9 @@ func TestIncreaseImageFamilyNotFound(t *testing.T) {
 	}
 	if len(fake.created) != 0 {
 		t.Fatal("instance creation attempted without an image")
+	}
+	if g.failures != 1 {
+		t.Fatalf("failures = %d, want the failed lookup to back off", g.failures)
 	}
 }
 
