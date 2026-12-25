@@ -24,3 +24,5 @@ jobs:
           go-version-input: ""
           go-version-file: go.mod
           go-package: ./...
+          # здесь запускается govulncheck@latest — не даём ему писать в общий кэш
+          cache: false
