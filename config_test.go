@@ -29,6 +29,7 @@ func TestValidate(t *testing.T) {
 		{name: "no memory", mutate: func(g *InstanceGroup) { g.MemoryGB = 0 }, wantErr: "memory_gb"},
 		{name: "no disk size", mutate: func(g *InstanceGroup) { g.DiskSizeGB = 0 }, wantErr: "disk_size_gb"},
 		{name: "bad core fraction", mutate: func(g *InstanceGroup) { g.CoreFraction = 150 }, wantErr: "core_fraction"},
+		{name: "negative gpus", mutate: func(g *InstanceGroup) { g.GPUs = -1 }, wantErr: "invalid plugin config gpus"},
 		{name: "no image", mutate: func(g *InstanceGroup) { g.ImageID = "" }, wantErr: "image_id or image_family"},
 		{name: "both images", mutate: func(g *InstanceGroup) { g.ImageFamily = "ubuntu-2404-lts" }, wantErr: "image_id, image_family"},
 		{name: "image folder without family", mutate: func(g *InstanceGroup) { g.ImageFolderID = "folder-2" }, wantErr: "image_folder_id requires image_family"},
@@ -78,8 +79,18 @@ func TestValidate(t *testing.T) {
 			name: "winrm with static credentials",
 			settings: provider.Settings{ConnectorConfig: provider.ConnectorConfig{
 				Protocol:             provider.ProtocolWinRMHttps,
+				Password:             "secret",
 				UseStaticCredentials: true,
 			}},
+		},
+		{
+			name: "winrm without password",
+			settings: provider.Settings{ConnectorConfig: provider.ConnectorConfig{
+				Protocol:             provider.ProtocolWinRM,
+				Key:                  []byte("key"),
+				UseStaticCredentials: true,
+			}},
+			wantErr: "winrm requires connector config password",
 		},
 		{
 			name:     "unknown protocol",
@@ -96,6 +107,7 @@ func TestValidate(t *testing.T) {
 				tt.mutate(g)
 			}
 
+			g.setConnectorDefaults()
 			err := g.validate()
 			switch {
 			case tt.wantErr == "" && err != nil:
@@ -111,6 +123,7 @@ func TestValidate(t *testing.T) {
 
 func TestValidateReportsAllErrors(t *testing.T) {
 	g := &InstanceGroup{}
+	g.setConnectorDefaults()
 	err := g.validate()
 	if err == nil {
 		t.Fatal("validate() = nil for an empty config")
