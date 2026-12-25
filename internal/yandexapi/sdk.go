@@ -20,6 +20,8 @@ const (
 	listPageSize = 1000
 	// как часто опрашиваем операцию создания
 	operationPollInterval = time.Second
+	// предел одного запроса вместе с получением IAM-токена
+	defaultCallTimeout = time.Minute
 )
 
 type sdkCompute struct {
@@ -29,6 +31,7 @@ type sdkCompute struct {
 
 	pageSize     int64
 	pollInterval sdkop.PollIntervalFunc
+	callTimeout  time.Duration
 }
 
 // NewSDKCompute: keyFile — authorized key сервисного аккаунта; пустой — берём
@@ -46,18 +49,33 @@ func NewSDKCompute(ctx context.Context, keyFile string) (Compute, error) {
 }
 
 func newSDKCompute(ctx context.Context, opts ...options.Option) (*sdkCompute, error) {
+	c := &sdkCompute{
+		pageSize:     listPageSize,
+		pollInterval: func(int) time.Duration { return operationPollInterval },
+		callTimeout:  defaultCallTimeout,
+	}
+
+	// Именно WithUnaryInterceptor, а не WithChainUnaryInterceptor: он выполняется
+	// раньше перехватчика SDK, который получает IAM-токен, и ограничивает и его.
+	opts = append(opts, options.WithCustomDialOptions(grpc.WithUnaryInterceptor(c.limitCall)))
+
 	sdk, err := ycsdk.Build(ctx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("could not build yandex cloud sdk: %w", err)
 	}
 
-	return &sdkCompute{
-		sdk:          sdk,
-		instances:    computesdk.NewInstanceClient(sdk),
-		images:       computesdk.NewImageClient(sdk),
-		pageSize:     listPageSize,
-		pollInterval: func(int) time.Duration { return operationPollInterval },
-	}, nil
+	c.sdk = sdk
+	c.instances = computesdk.NewInstanceClient(sdk)
+	c.images = computesdk.NewImageClient(sdk)
+	return c, nil
+}
+
+// limitCall ограничивает каждый запрос по времени: раннер ходит в плагин из
+// одного потока, и зависший запрос остановил бы его целиком.
+func (c *sdkCompute) limitCall(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	ctx, cancel := context.WithTimeout(ctx, c.callTimeout)
+	defer cancel()
+	return invoker(ctx, method, req, reply, conn, opts...)
 }
 
 func (c *sdkCompute) ListInstances(ctx context.Context, folderID string) ([]Instance, error) {
