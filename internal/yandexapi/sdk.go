@@ -227,18 +227,12 @@ func (c *sdkCompute) Close(ctx context.Context) error {
 	return c.sdk.Shutdown(ctx)
 }
 
-// mapError добавляет к gRPC-ошибке наш sentinel, исходная остаётся в цепочке.
+// mapError добавляет к NotFound наш sentinel, исходная ошибка остаётся в цепочке.
 func mapError(err error) error {
-	switch status.Code(err) {
-	case codes.NotFound:
+	if status.Code(err) == codes.NotFound {
 		return fmt.Errorf("%w: %w", ErrNotFound, err)
-	case codes.ResourceExhausted:
-		return fmt.Errorf("%w: %w", ErrResourceExhausted, err)
-	case codes.Unavailable, codes.Internal:
-		return fmt.Errorf("%w: %w", ErrUnavailable, err)
-	default:
-		return err
 	}
+	return err
 }
 
 func fromProto(instance *compute.Instance) Instance {

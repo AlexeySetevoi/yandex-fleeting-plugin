@@ -48,26 +48,37 @@ func (g *InstanceGroup) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (g *InstanceGroup) validate() error {
-	var errs []error
-
+// setConnectorDefaults дополняет connector_config до validate: от протокола
+// зависит, что проверять.
+func (g *InstanceGroup) setConnectorDefaults() {
 	if g.settings.Protocol == "" {
 		g.settings.Protocol = provider.ProtocolSSH
+	}
+	if g.settings.Username != "" {
+		return
 	}
 
 	switch g.settings.Protocol {
 	case provider.ProtocolSSH:
-		if g.settings.Username == "" {
-			// на стандартных образах вход под root закрыт
-			g.settings.Username = "ubuntu"
-		}
+		// на стандартных образах вход под root закрыт
+		g.settings.Username = "ubuntu"
 	case provider.ProtocolWinRM, provider.ProtocolWinRMHttps:
-		if g.settings.Username == "" {
-			g.settings.Username = "Administrator"
-		}
+		g.settings.Username = "Administrator"
+	}
+}
+
+func (g *InstanceGroup) validate() error {
+	var errs []error
+
+	switch g.settings.Protocol {
+	case provider.ProtocolSSH:
+	case provider.ProtocolWinRM, provider.ProtocolWinRMHttps:
 		// пароль администратора Compute API не выдаёт
 		if !g.settings.UseStaticCredentials {
 			errs = append(errs, errors.New("winrm requires connector config use_static_credentials = true: yandex cloud does not generate instance passwords"))
+		}
+		if g.settings.Password == "" {
+			errs = append(errs, errors.New("winrm requires connector config password: it is the only way to authenticate"))
 		}
 	default:
 		errs = append(errs, fmt.Errorf("unsupported connector config protocol: %s", g.settings.Protocol))
@@ -123,6 +134,9 @@ func (g *InstanceGroup) validate() error {
 	}
 	if g.CoreFraction < 0 || g.CoreFraction > 100 {
 		errs = append(errs, fmt.Errorf("invalid plugin config core_fraction: %d", g.CoreFraction))
+	}
+	if g.GPUs < 0 {
+		errs = append(errs, fmt.Errorf("invalid plugin config gpus: %d", g.GPUs))
 	}
 	if g.DiskSizeGB <= 0 {
 		errs = append(errs, errors.New("missing required plugin config: disk_size_gb"))

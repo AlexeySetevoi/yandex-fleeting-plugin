@@ -481,20 +481,19 @@ func TestSDKCreateInstanceOperationFails(t *testing.T) {
 		t.Fatalf("CreateInstance() = %v, want the request to be accepted", err)
 	}
 
-	if _, err := op.Wait(testContext(t)); !errors.Is(err, ErrResourceExhausted) {
-		t.Fatalf("Wait() = %v, want ErrResourceExhausted", err)
+	if _, err := op.Wait(testContext(t)); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("Wait() = %v, want ResourceExhausted", err)
 	}
 }
 
 func TestSDKCreateInstanceRequestFails(t *testing.T) {
 	tests := []struct {
-		name     string
-		err      error
-		sentinel error
+		name string
+		err  error
 	}{
-		{name: "quota", err: status.Error(codes.ResourceExhausted, "quota exceeded"), sentinel: ErrResourceExhausted},
-		{name: "unavailable", err: status.Error(codes.Unavailable, "zone is unavailable"), sentinel: ErrUnavailable},
-		{name: "internal", err: status.Error(codes.Internal, "internal error"), sentinel: ErrUnavailable},
+		{name: "quota", err: status.Error(codes.ResourceExhausted, "quota exceeded")},
+		{name: "unavailable", err: status.Error(codes.Unavailable, "zone is unavailable")},
+		{name: "internal", err: status.Error(codes.Internal, "internal error")},
 		{name: "permission denied", err: status.Error(codes.PermissionDenied, "denied")},
 	}
 
@@ -509,13 +508,6 @@ func TestSDKCreateInstanceRequestFails(t *testing.T) {
 			}
 			if status.Code(err) != status.Code(tt.err) {
 				t.Fatalf("CreateInstance() code = %s, want %s", status.Code(err), status.Code(tt.err))
-			}
-			if tt.sentinel != nil && !errors.Is(err, tt.sentinel) {
-				t.Fatalf("CreateInstance() = %v, want %v", err, tt.sentinel)
-			}
-			if errors.Is(err, ErrResourceExhausted) != errors.Is(tt.sentinel, ErrResourceExhausted) ||
-				errors.Is(err, ErrUnavailable) != errors.Is(tt.sentinel, ErrUnavailable) {
-				t.Fatalf("CreateInstance() = %v: would trigger a placement fallback it should not", err)
 			}
 			if cloud.polls != 0 {
 				t.Fatal("operation polled although Create itself failed")

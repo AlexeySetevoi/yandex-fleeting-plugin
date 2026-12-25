@@ -10,6 +10,7 @@ import (
 	"math"
 	mrand "math/rand/v2"
 	"path"
+	"slices"
 	"sync"
 	"time"
 
@@ -30,11 +31,6 @@ const (
 
 	// как часто Update повторяет удаление сломанной ВМ
 	brokenDeleteRetry = time.Minute
-
-	// пауза после отказа всех размещений, удваивается до backoffMax;
-	// backoffMax же — сколько ждём исхода пробного инстанса
-	backoffMin = 10 * time.Second
-	backoffMax = 5 * time.Minute
 )
 
 // Порядок, в котором пробуются размещения для нового инстанса.
@@ -90,7 +86,7 @@ type InstanceGroup struct {
 	GPUs         int     `json:"gpus"`
 
 	// ImageID и ImageFamily взаимоисключающие. Семейство ищется в
-	// ImageFolderID (по умолчанию standard-images) при каждом создании, так
+	// ImageFolderID (по умолчанию standard-images) при каждом Increase, так
 	// что новые сборки образа подхватываются без правки конфига.
 	ImageID       string `json:"image_id"`
 	ImageFamily   string `json:"image_family"`
@@ -124,7 +120,8 @@ type InstanceGroup struct {
 	sshKeysMetadata string
 
 	// За принятыми запросами на создание следят фоновые горутины: Increase
-	// их не ждёт, иначе встаёт весь цикл раннера (он однопоточный).
+	// их не ждёт, иначе встаёт весь цикл раннера (он однопоточный). Отмена
+	// watchCtx и watchers.Add — под mu: после Shutdown новых горутин нет.
 	watchCtx    context.Context
 	watchCancel context.CancelFunc
 	watchers    sync.WaitGroup
@@ -135,10 +132,14 @@ type InstanceGroup struct {
 	// следующее стартовое размещение для round_robin
 	nextPlacement int
 
-	// brokenDeletes — когда Update последний раз удалял сломанную ВМ,
-	// warned — последний залогированный незнакомый статус; ключ — id инстанса
-	brokenDeletes map[string]time.Time
-	warned        map[string]string
+	// accepted — id принятых ВМ, которых Update ещё не видел в списке
+	accepted map[string]struct{}
+
+	// deleting — ВМ, удаление которых мы запросили, и когда Update последний
+	// раз удалял такую как сломанную (ноль — удалял только Decrease); warned —
+	// последний залогированный незнакомый статус; ключ — id инстанса
+	deleting map[string]time.Time
+	warned   map[string]string
 
 	// Бэкоф: fleeting повторяет Increase каждые 2 с без паузы, и без неё
 	// каждая попытка — инстанс и диск, которые тут же откатываются.
@@ -156,6 +157,7 @@ func (g *InstanceGroup) Init(ctx context.Context, log hclog.Logger, settings pro
 	g.settings = settings
 	g.log = log.With("folder_id", g.FolderID, "name", g.Name)
 
+	g.setConnectorDefaults()
 	if err := g.validate(); err != nil {
 		return provider.ProviderInfo{}, err
 	}
@@ -179,6 +181,9 @@ func (g *InstanceGroup) Init(ctx context.Context, log hclog.Logger, settings pro
 
 	g.watchCtx, g.watchCancel = context.WithCancel(context.Background())
 	g.exhaustedUntil = map[Placement]time.Time{}
+	g.accepted = map[string]struct{}{}
+	g.deleting = map[string]time.Time{}
+	g.warned = map[string]string{}
 	if g.now == nil {
 		g.now = time.Now
 	}
@@ -197,6 +202,11 @@ func (g *InstanceGroup) Init(ctx context.Context, log hclog.Logger, settings pro
 // забывает без Decrease, и ВМ остаётся в каталоге навсегда. Поэтому сломанные
 // ВМ удаляем здесь сами, а незнакомый статус не пропускаем.
 func (g *InstanceGroup) Update(ctx context.Context, update func(instance string, state provider.State)) error {
+	// до List: ВМ, принятой после снимка списка, в нём и не должно быть
+	g.mu.Lock()
+	accepted := slices.Collect(maps.Keys(g.accepted))
+	g.mu.Unlock()
+
 	instances, err := g.client.ListInstances(ctx, g.FolderID)
 	if err != nil {
 		return fmt.Errorf("could not list instances: %w", err)
@@ -223,27 +233,32 @@ func (g *InstanceGroup) Update(ctx context.Context, update func(instance string,
 
 		update(instance.ID, state)
 	}
-	g.forgetUnseen(seen)
+	for _, id := range accepted {
+		if _, ok := seen[id]; !ok {
+			// ВМ откатилась раньше, чем мы её увидели. fleeting ждёт её id, и без
+			// него слот занят навсегда; один раз отдадим — дальше забудет сам
+			g.log.Warn("accepted instance is not in the list", "id", id)
+			update(id, provider.StateCreating)
+		}
+	}
+	g.forget(accepted, seen)
 
 	return nil
 }
 
 // deleteBroken удаляет ВМ, которая сама не вернётся, не чаще раза в
 // brokenDeleteRetry: пока облако её не убрало, Update видит её снова. Ошибка
-// только в лог — повторим на следующем цикле (например, при упоре в лимит
+// только в лог: повторим через brokenDeleteRetry (например, при упоре в лимит
 // активных операций).
 func (g *InstanceGroup) deleteBroken(ctx context.Context, instance yandexapi.Instance) {
 	now := g.now()
 
 	g.mu.Lock()
-	if at, ok := g.brokenDeletes[instance.ID]; ok && now.Sub(at) < brokenDeleteRetry {
+	if at, ok := g.deleting[instance.ID]; ok && now.Sub(at) < brokenDeleteRetry {
 		g.mu.Unlock()
 		return
 	}
-	if g.brokenDeletes == nil {
-		g.brokenDeletes = map[string]time.Time{}
-	}
-	g.brokenDeletes[instance.ID] = now
+	g.deleting[instance.ID] = now
 	g.mu.Unlock()
 
 	g.log.Warn("instance is broken, deleting", "id", instance.ID, "instance_name", instance.Name, "status", instance.Status)
@@ -260,22 +275,25 @@ func (g *InstanceGroup) warnUnrecognized(id, status string) {
 	if g.warned[id] == status {
 		return
 	}
-	if g.warned == nil {
-		g.warned = map[string]string{}
-	}
 	g.warned[id] = status
 
 	g.log.Warn("unrecognized instance status, reporting as creating", "id", id, "status", status)
 }
 
-// forgetUnseen чистит учёт по ВМ, которых в каталоге больше нет.
-func (g *InstanceGroup) forgetUnseen(seen map[string]struct{}) {
+// forget чистит учёт: принятые ВМ, о которых Update уже сообщил, и те, которых
+// в каталоге больше нет. Если ушла удалённая нами ВМ, освободилась квота — пауза
+// больше не нужна. ВМ, которую после отказа откатило облако, её не снимает.
+func (g *InstanceGroup) forget(accepted []string, seen map[string]struct{}) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	for id := range g.brokenDeletes {
+	for _, id := range accepted {
+		delete(g.accepted, id)
+	}
+	for id := range g.deleting {
 		if _, ok := seen[id]; !ok {
-			delete(g.brokenDeletes, id)
+			delete(g.deleting, id)
+			g.endPause()
 		}
 	}
 	for id := range g.warned {
@@ -287,12 +305,20 @@ func (g *InstanceGroup) forgetUnseen(seen map[string]struct{}) {
 
 // Increase возвращается, как только облако приняло запросы: инстанс с этого
 // момента виден в Update как creating. Ошибки квоты, прав и конфигурации
-// приходят сразу и попадают в ответ; то, что выясняется позже (нехватка
-// ресурсов зоны), ловит watch. Если отказали все запросы, следующие ждут
-// паузы (см. admit).
+// приходят сразу: в ответ, а если часть запросов принята — в лог; то, что
+// выясняется позже (нехватка ресурсов зоны), ловит watch. Если отказали все
+// запросы, следующие ждут паузы (см. admit).
 func (g *InstanceGroup) Increase(ctx context.Context, delta int) (int, error) {
 	delta, err := g.admit(delta)
 	if delta == 0 {
+		return 0, err
+	}
+
+	imageID, err := g.resolveImage(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			g.fail(err)
+		}
 		return 0, err
 	}
 
@@ -307,7 +333,7 @@ func (g *InstanceGroup) Increase(ctx context.Context, delta int) (int, error) {
 
 	for range delta {
 		eg.Go(func() error {
-			op, placement, err := g.createInstance(ctx)
+			op, placement, err := g.createInstance(ctx, imageID)
 
 			mu.Lock()
 			defer mu.Unlock()
@@ -326,73 +352,32 @@ func (g *InstanceGroup) Increase(ctx context.Context, delta int) (int, error) {
 	_ = eg.Wait()
 
 	err = errors.Join(errs...)
+	if succeeded > 0 {
+		// gRPC вместе с ошибкой ответ не передаёт: раннер увидел бы 0 принятых
+		// и заказал бы всю пачку ещё раз
+		if err != nil {
+			g.log.Error("some instances were not requested", "succeeded", succeeded, "requested", delta, "error", err)
+		}
+		return succeeded, nil
+	}
+
 	// отменённый запрос раннера — не отказ облака
-	if succeeded == 0 && ctx.Err() == nil {
+	if ctx.Err() == nil {
 		g.fail(err)
 	}
-
-	return succeeded, err
+	return 0, err
 }
 
-// admit решает, сколько инстансов можно запросить сейчас: во время паузы —
-// ни одного, после неё — один пробный, пока какой-нибудь инстанс не поднимется.
-func (g *InstanceGroup) admit(delta int) (int, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	if g.failures == 0 {
-		return delta, nil
+func (g *InstanceGroup) resolveImage(ctx context.Context) (string, error) {
+	if g.ImageFamily == "" {
+		return g.ImageID, nil
 	}
 
-	now := g.now()
-	if now.Before(g.retryAt) {
-		return 0, fmt.Errorf("backing off after %d failed attempts, next attempt in %s: %w",
-			g.failures, g.retryAt.Sub(now).Round(time.Second), g.lastErr)
+	id, err := g.client.LatestImageByFamily(ctx, g.ImageFolderID, g.ImageFamily)
+	if err != nil {
+		return "", fmt.Errorf("could not resolve image family %s/%s: %w", g.ImageFolderID, g.ImageFamily, err)
 	}
-	if now.Before(g.probeUntil) {
-		return 0, nil
-	}
-
-	g.probeUntil = now.Add(backoffMax)
-	g.log.Info("requesting a probe instance after failures", "failures", g.failures)
-	return 1, nil
-}
-
-// fail считает отказ и откладывает следующую попытку. Отказы внутри уже идущей
-// паузы не считаются: пачка инстансов, упавших разом, — один отказ.
-func (g *InstanceGroup) fail(err error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	now := g.now()
-	if now.Before(g.retryAt) {
-		return
-	}
-
-	g.failures++
-	delay := backoffMax
-	if shift := g.failures - 1; shift < 16 {
-		delay = min(backoffMin<<shift, backoffMax)
-	}
-	g.retryAt = now.Add(delay)
-	g.probeUntil = time.Time{}
-	g.lastErr = err
-
-	g.log.Warn("instance creation failed, backing off", "failures", g.failures, "for", delay, "error", err)
-}
-
-// succeed снимает бэкоф: инстанс поднялся, облако снова выдаёт машины.
-func (g *InstanceGroup) succeed() {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	if g.failures > 0 {
-		g.log.Info("instance created, backoff reset", "failures", g.failures)
-	}
-	g.failures = 0
-	g.retryAt = time.Time{}
-	g.probeUntil = time.Time{}
-	g.lastErr = nil
+	return id, nil
 }
 
 // createInstance перебирает варианты размещения по порядку и переходит к
@@ -400,19 +385,10 @@ func (g *InstanceGroup) succeed() {
 // (ResourceExhausted, Unavailable, FailedPrecondition "Zone is down",
 // PermissionDenied на подсеть), по коду её от ошибки конфигурации не отличить.
 // Ошибка конфигурации повторится во всех вариантах и вернётся вместе с ними.
-func (g *InstanceGroup) createInstance(ctx context.Context) (yandexapi.CreateOperation, Placement, error) {
-	imageID := g.ImageID
-	if g.ImageFamily != "" {
-		var err error
-		if imageID, err = g.client.LatestImageByFamily(ctx, g.ImageFolderID, g.ImageFamily); err != nil {
-			return nil, Placement{}, fmt.Errorf("could not resolve image family %s/%s: %w", g.ImageFolderID, g.ImageFamily, err)
-		}
-	}
-
+func (g *InstanceGroup) createInstance(ctx context.Context, imageID string) (yandexapi.CreateOperation, Placement, error) {
 	var errs []error
 
-	candidates := g.orderedPlacements()
-	for i, p := range candidates {
+	for _, p := range g.orderedPlacements() {
 		op, err := g.client.CreateInstance(ctx, yandexapi.CreateInstanceRequest{
 			FolderID: g.FolderID,
 			// имя новое на каждую попытку, чтобы не упереться в уникальность
@@ -445,10 +421,7 @@ func (g *InstanceGroup) createInstance(ctx context.Context) (yandexapi.CreateOpe
 			break
 		}
 		g.deferPlacement(p)
-
-		if i < len(candidates)-1 {
-			g.log.Warn("placement failed, trying next placement", "zone", p.Zone, "platform_id", p.PlatformID, "error", err)
-		}
+		g.log.Warn("placement failed", "zone", p.Zone, "platform_id", p.PlatformID, "cooldown", placementCooldown, "error", err)
 	}
 
 	return nil, Placement{}, fmt.Errorf("could not create instance: %w", errors.Join(errs...))
@@ -458,10 +431,8 @@ func (g *InstanceGroup) createInstance(ctx context.Context) (yandexapi.CreateOpe
 // placementCooldown.
 func (g *InstanceGroup) deferPlacement(p Placement) {
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	g.exhaustedUntil[p] = g.now().Add(placementCooldown)
-	g.mu.Unlock()
-
-	g.log.Warn("placement moved to the end of the list", "zone", p.Zone, "platform_id", p.PlatformID, "for", placementCooldown)
 }
 
 // orderedPlacements — размещения по кругу от стартового (см. PlacementStrategy),
@@ -498,11 +469,19 @@ func (g *InstanceGroup) orderedPlacements() []Placement {
 	return append(ordered, exhausted...)
 }
 
-// watch дожидается операции создания в фоне. Упавшую операцию облако
-// откатывает само: инстанс пропадает из списка, и раннер запрашивает замену —
-// к тому моменту размещение уже в конце очереди, а Increase на паузе (см. fail).
+// watch берёт принятую ВМ на учёт и дожидается операции создания в фоне.
+// Упавшую операцию облако откатывает само: инстанс пропадает из списка, и раннер
+// запрашивает замену — к тому моменту размещение уже в конце очереди, а если
+// недавно отказали все, то Increase на паузе (см. fail).
 func (g *InstanceGroup) watch(op yandexapi.CreateOperation, p Placement) {
+	g.mu.Lock()
+	g.accepted[op.InstanceID()] = struct{}{}
+	if g.watchCtx.Err() != nil {
+		g.mu.Unlock()
+		return // плагин остановлен
+	}
 	g.watchers.Add(1)
+	g.mu.Unlock()
 
 	go func() {
 		defer g.watchers.Done()
@@ -517,10 +496,12 @@ func (g *InstanceGroup) watch(op yandexapi.CreateOperation, p Placement) {
 			return // плагин останавливается, операция здесь ни при чём
 		}
 
-		g.log.Error("instance creation failed after the request was accepted", "id", op.InstanceID(), "zone", p.Zone, "platform_id", p.PlatformID, "error", err)
+		g.log.Error("instance creation failed after the request was accepted", "id", op.InstanceID(), "zone", p.Zone, "platform_id", p.PlatformID, "cooldown", placementCooldown, "error", err)
 
 		g.deferPlacement(p)
-		g.fail(fmt.Errorf("zone %s platform %s: %w", p.Zone, p.PlatformID, err))
+		if !g.tryNextPlacement() {
+			g.fail(fmt.Errorf("zone %s platform %s: %w", p.Zone, p.PlatformID, err))
+		}
 	}()
 }
 
@@ -569,9 +550,21 @@ func (g *InstanceGroup) Decrease(ctx context.Context, instances []string) ([]str
 		}
 
 		deleted = append(deleted, id)
+
+		g.mu.Lock()
+		g.deleting[id] = time.Time{}
+		g.mu.Unlock()
 	}
 
-	return deleted, errors.Join(errs...)
+	err := errors.Join(errs...)
+	if len(deleted) > 0 {
+		// как в Increase: с ошибкой раннер не узнал бы об удалённых
+		if err != nil {
+			g.log.Error("some instances were not deleted", "error", err)
+		}
+		return deleted, nil
+	}
+	return nil, err
 }
 
 func (g *InstanceGroup) ConnectInfo(ctx context.Context, id string) (provider.ConnectInfo, error) {
@@ -603,7 +596,9 @@ func (g *InstanceGroup) Resume(_ context.Context, _ []string) ([]string, error) 
 
 func (g *InstanceGroup) Shutdown(ctx context.Context) error {
 	if g.watchCancel != nil {
+		g.mu.Lock()
 		g.watchCancel()
+		g.mu.Unlock()
 		g.watchers.Wait()
 	}
 
