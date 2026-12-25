@@ -59,6 +59,9 @@ func TestSDKWaitReportsOperationError(t *testing.T) {
 			if status.Code(err) != code || !strings.Contains(err.Error(), "zone is full") {
 				t.Errorf("Wait(createDone=%v) = %v, want the %s operation error", createDone, err, code)
 			}
+			if id := op.InstanceID(); id != "new-instance" {
+				t.Errorf("InstanceID() after Wait = %q, want new-instance", id)
+			}
 			if cloud.polls > 1 {
 				t.Errorf("Wait(createDone=%v) polled a finished operation %d times", createDone, cloud.polls)
 			}

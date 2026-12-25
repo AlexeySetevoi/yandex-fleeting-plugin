@@ -150,16 +150,19 @@ func (c *sdkCompute) CreateInstance(ctx context.Context, req CreateInstanceReque
 		return nil, mapError(err)
 	}
 
-	return &sdkCreateOperation{op: op, pollInterval: c.pollInterval}, nil
+	return &sdkCreateOperation{op: op, instanceID: op.Metadata().GetInstanceId(), pollInterval: c.pollInterval}, nil
 }
 
 type sdkCreateOperation struct {
-	op           *computesdk.InstanceCreateOperation
+	op *computesdk.InstanceCreateOperation
+	// запоминаем сразу: опрос заменяет op целиком, а без metadata в новом
+	// ответе Metadata() паникует
+	instanceID   string
 	pollInterval sdkop.PollIntervalFunc
 }
 
 func (o *sdkCreateOperation) InstanceID() string {
-	return o.op.Metadata().GetInstanceId()
+	return o.instanceID
 }
 
 func (o *sdkCreateOperation) Wait(ctx context.Context) (*Instance, error) {
