@@ -39,7 +39,7 @@ Instance Groups не используются: плагин сам создаё�
 | `compute.editor` | создавать, читать и удалять ВМ и диски |
 | `vpc.user` | подключать ВМ к подсети и группам безопасности |
 | `vpc.publicAdmin` | только при `nat = true` — выдавать публичный адрес |
-| `iam.serviceAccounts.user` | только при `service_account_id` — привязывать аккаунт к ВМ |
+| `iam.serviceAccounts.user` на аккаунт воркеров | только при `service_account_id` — привязывать аккаунт к ВМ |
 | `compute.images.user` на каталог с образом | только если образ лежит в другом каталоге |
 
 ```shell
@@ -48,6 +48,9 @@ yc resource-manager folder add-access-binding <folder_id> \
   --role compute.editor --subject serviceAccount:<sa_id>
 yc resource-manager folder add-access-binding <folder_id> \
   --role vpc.user --subject serviceAccount:<sa_id>
+# только при service_account_id: роль на сам аккаунт воркеров, а не на каталог
+yc iam service-account add-access-binding <worker_sa_id> \
+  --role iam.serviceAccounts.user --subject serviceAccount:<sa_id>
 yc iam key create --service-account-name gitlab-fleeting --output yc-key.json
 ```
 
@@ -58,6 +61,9 @@ yc iam key create --service-account-name gitlab-fleeting --output yc-key.json
 Если ключ не задан, плагин берёт сервисный аккаунт, привязанный к ВМ, на которой он запущен (через metadata) — это
 режим для раннер-менеджера, живущего внутри Yandex Cloud. Вне облака без ключа первый же запрос упадёт с ошибкой
 авторизации.
+
+Label `fleeting-group` прав не ограничивает: `compute.editor` действует на все ВМ каталога, а не только на машины
+группы. Если в каталоге есть что-то кроме CI, заведите под раннер отдельный.
 
 ## Сборка
 
@@ -108,10 +114,12 @@ curl -fsSLO "https://github.com/AlexeySetevoi/yandex-fleeting-plugin/releases/do
 sudo apt install ./fleeting-plugin-yandex_<версия>_amd64.deb
 
 # RHEL/Rocky/Alma
-sudo rpm -Uvh "https://github.com/AlexeySetevoi/yandex-fleeting-plugin/releases/download/<версия>/fleeting-plugin-yandex-<версия>-1.x86_64.rpm"
+curl -fsSLO "https://github.com/AlexeySetevoi/yandex-fleeting-plugin/releases/download/<версия>/fleeting-plugin-yandex-<версия>-1.x86_64.rpm"
+sudo rpm -Uvh ./fleeting-plugin-yandex-<версия>-1.x86_64.rpm   # rpm не подписан, сначала проверьте файл
 ```
 
-Для arm64 — `_arm64.deb` и `.aarch64.rpm`.
+Для arm64 — `_arm64.deb` и `.aarch64.rpm`. Как проверить скачанное до установки — в разделе
+[«Проверка подлинности»](#проверка-подлинности).
 
 Либо просто бинарь:
 
@@ -120,6 +128,18 @@ curl -fsSL -o fleeting-plugin-yandex \
   "https://github.com/AlexeySetevoi/yandex-fleeting-plugin/releases/download/<версия>/fleeting-plugin-yandex-linux-amd64"
 chmod +x fleeting-plugin-yandex
 ```
+
+С ВМ внутри Yandex Cloud `github.com` может не открываться (в проверочном прогоне соединение не устанавливалось
+вовсе, `packages.gitlab.com` отвечал через раз) — тогда скачайте пакет там, где GitHub доступен, и скопируйте на хост.
+APT-репозиторий живёт на `alexeysetevoi.github.io`, это другой хост — доступность проверяйте отдельно.
+
+### Подключение к раннеру
+
+1. Поставить пакет либо положить бинарь на хост, где крутится `gitlab-runner` (например,
+   `/etc/gitlab-runner/plugins/fleeting-plugin-yandex`, `root:root`, `0755`).
+2. Указать в `plugin` секции `[runners.autoscaler]` имя (для пакета) или полный путь (для бинаря).
+3. `systemctl restart gitlab-runner` — новый бинарь плагина подхватывается только при рестарте раннера. Правки
+   самого `config.toml` раннер перечитывает сам.
 
 ### Проверка подлинности
 
@@ -154,26 +174,21 @@ gh attestation verify $F -R $R --predicate-type https://spdx.dev/Document/v2.3  
 gh release verify <версия> -R $R                                                  # релиз не подменён
 gh release verify-asset <версия> $F -R $R                                         # файл именно из этого релиза
 
-gpg --import fleeting-plugin-yandex.asc   # без gh: подпись SHA256SUMS ключом проекта
+# без gh: подпись SHA256SUMS ключом проекта
+gpg --show-keys fleeting-plugin-yandex.asc   # сначала сверить отпечаток, см. ниже
+gpg --import fleeting-plugin-yandex.asc
 gpg --verify SHA256SUMS.asc SHA256SUMS
 sha256sum -c SHA256SUMS --ignore-missing
 ```
+
+Отпечаток ключа должен быть `82B3 6F97 AD8D 2A0C 4FB0  49D5 78AB 270A ED1D C16D`. Если он другой, дальше не идите:
+ключ лежит рядом с подписью, и подменить их можно вместе.
 
 Нужен свежий `gh` с [cli.github.com](https://cli.github.com/): в 2.46 из репозитория Ubuntu команд `attestation` и
 `release verify` ещё нет.
 
 Сами пакеты не подписаны: `rpm -K` и `dnf` подпись не видят; для `apt` подписан репозиторий, для файлов из
 релиза — `SHA256SUMS`.
-
-С ВМ внутри Yandex Cloud `github.com` может не открываться (в проверочном прогоне соединение не устанавливалось
-вовсе, `packages.gitlab.com` отвечал через раз) — тогда скачайте пакет там, где GitHub доступен, и скопируйте на хост.
-APT-репозиторий живёт на `alexeysetevoi.github.io`, это другой хост — доступность проверяйте отдельно.
-
-1. Поставить пакет либо положить бинарь на хост, где крутится `gitlab-runner` (например,
-   `/etc/gitlab-runner/plugins/fleeting-plugin-yandex`, `root:root`, `0755`).
-2. Указать в `plugin` секции `[runners.autoscaler]` имя (для пакета) или полный путь (для бинаря).
-3. `systemctl restart gitlab-runner` — новый бинарь плагина подхватывается только при рестарте раннера. Правки
-   самого `config.toml` раннер перечитывает сам.
 
 ## Конфигурация (`plugin_config`)
 
@@ -212,6 +227,10 @@ APT-репозиторий живёт на `alexeysetevoi.github.io`, это д�
 Набор допустимых сочетаний `cores` / `memory_gb` / `core_fraction` зависит от платформы — см.
 [уровни производительности](https://yandex.cloud/ru/docs/compute/concepts/performance-levels). Недопустимое
 сочетание API отклонит при создании ВМ, ошибка будет в логе раннера.
+
+Джоба на воркере может прочитать metadata-сервис (`169.254.169.254`): `user_data`, все ключи `metadata` и IAM-токен
+аккаунта из `service_account_id`. Поэтому не кладите туда секреты, а воркерам заведите отдельный сервисный аккаунт с
+минимумом ролей — ни в коем случае не аккаунт самого плагина.
 
 ## Фолбэк по зонам и платформам (`placements`)
 
@@ -313,6 +332,7 @@ ru-central1-c), `PERMISSION_DENIED` на подсеть зоны и `UNAVAILABLE
       image_family             = "ubuntu-2404-lts"
       disk_size_gb             = 50
       nat                      = true
+      security_group_ids       = ["enp..."]   # входящий 22 только с адреса раннер-менеджера, исходящий открыт
       user_data_file           = "/etc/gitlab-runner/docker-cloud-init.yaml"
 
     [runners.autoscaler.connector_config]
@@ -337,6 +357,9 @@ SSH-ключ: плагин при старте генерирует пару ed2
 `use_external_addr = true` нужен, когда раннер-менеджер снаружи облака и ходит на ВМ по публичному адресу (тогда
 обязателен и `nat = true`). Если менеджер в той же сети VPC — уберите оба: подключение пойдёт по внутреннему адресу,
 публичные адреса не тратятся.
+
+Ключ хоста при входе по SSH не проверяется: так устроена библиотека fleeting, и плагин на это повлиять не может.
+Поэтому, где возможно, ходите на воркеры по внутреннему адресу или через VPN.
 
 `instance_ready_command` обязателен, если Docker ставится через cloud-init: ВМ переходит в `RUNNING` раньше, чем
 cloud-init закончит работу, и без проверки первая джоба упадёт на отсутствующем Docker.
@@ -396,8 +419,8 @@ yc vpc subnet update <подсеть> --route-table-id <route_table_id>
 ## Пример: Windows-раннер по WinRM
 
 Compute API не генерирует и не отдаёт пароль администратора, поэтому для WinRM обязателен
-`use_static_credentials = true` — без него плагин не стартует. Учётные данные должны быть в самом образе:
-собственный образ (Packer + QEMU) с запечённым паролем `Administrator`, включённым WinRM и HTTPS-слушателем.
+`use_static_credentials = true` и непустой `password` — без них плагин не стартует. Учётные данные должны быть в самом
+образе: собственный образ (Packer + QEMU) с запечённым паролем `Administrator`, включённым WinRM и HTTPS-слушателем.
 
 ```toml
 [[runners]]
@@ -440,8 +463,9 @@ Compute API не генерирует и не отдаёт пароль адми
 Что нужно знать:
 
 - **`winrm+https`, а не `winrm`.** Коннектор раннера ходит по NTLM без шифрования сообщений, поэтому по HTTP он
-  работает только с `AllowUnencrypted=true` на стороне Windows. По HTTPS сертификат не проверяется — подойдёт
-  самоподписанный.
+  работает только с `AllowUnencrypted=true` на стороне Windows. По HTTPS библиотека fleeting
+  сертификат не проверяет: самоподписанный подойдёт, но подмену сервера никто не заметит. Поэтому WinRM — только по
+  доверенной сети: внутренний адрес или VPN.
 - **Импорт образа: qcow2 только со сжатием zlib.** Образ со сжатием zstd (`compression_type=zstd`) Compute отклоняет
   за секунды с невнятной ошибкой `url source invalid`, хотя ссылка рабочая. Конвертация:
   `qemu-img convert -O qcow2 -c -o compression_type=zlib in.qcow2 out.qcow2`. Дальше — загрузка в Object Storage,
@@ -522,8 +546,8 @@ goreleaser release --snapshot --clean --skip=publish   # локальная пр
   результате операции, отмена по контексту;
 - разбор конфига тем же путём, что в бою (TOML → JSON → структура), включая все примеры `toml` из этого README:
   пример, который плагин не примет, уронит тест;
-- валидация конфига и маппинг статусов, включая сверку с enum из API — новый статус в SDK уронит тест, а не будет
-  молча пропускаться в `Update`.
+- валидация конфига и маппинг статусов, включая сверку с enum из API — новый статус в SDK уронит тест. В бою
+  незнакомый статус пишется в лог, а ВМ отдаётся раннеру как `creating`.
 
 Покрытие: `go test ./... -coverprofile=coverage.out && go tool cover -func=coverage.out`.
 
@@ -533,6 +557,8 @@ goreleaser release --snapshot --clean --skip=publish   # локальная пр
 работа `ssh-keys` на конкретном образе) — это проверяет `cmd/smoketest`: Init →
 Increase(`-count`, по умолчанию 1) → ожидание `RUNNING` → ConnectInfo → реальный вход по SSH/WinRM тем же пакетом `fleeting/connector`,
 что использует GitLab Runner → Decrease → Shutdown. Создаёт настоящую ВМ (и удаляет её, если не задан `-keep`).
+В конце удаляется вся группа `-name` (по умолчанию `smoketest`), поэтому не указывайте имя группы раннера. Если в группе
+уже есть ВМ, в том числе после `-keep`, тест не запустится.
 
 ```shell
 YC_SERVICE_ACCOUNT_KEY_FILE=yc-key.json go run ./cmd/smoketest \
