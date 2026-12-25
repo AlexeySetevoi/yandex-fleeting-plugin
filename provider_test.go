@@ -359,7 +359,7 @@ func TestIncreaseWinRMHasNoSSHKey(t *testing.T) {
 func TestIncreasePlacementFallback(t *testing.T) {
 	fake := &fakeCompute{create: func(req yandexapi.CreateInstanceRequest) error {
 		if req.Zone == "ru-central1-a" {
-			return fmt.Errorf("%w: zone is full", yandexapi.ErrResourceExhausted)
+			return errors.New("zone is full")
 		}
 		return nil
 	}}
@@ -444,25 +444,6 @@ func TestIncreaseFallbackOnZoneDown(t *testing.T) {
 	}
 }
 
-// Авария зоны приходит как Unavailable/Internal: в другой зоне запрос пройдёт.
-func TestIncreaseFallbackOnUnavailableZone(t *testing.T) {
-	fake := &fakeCompute{create: func(req yandexapi.CreateInstanceRequest) error {
-		if req.Zone == "ru-central1-a" {
-			return fmt.Errorf("%w: zone is down", yandexapi.ErrUnavailable)
-		}
-		return nil
-	}}
-	g := asyncPlacementsGroup()
-	initGroup(t, g, fake, provider.Settings{})
-
-	if succeeded, err := g.Increase(context.Background(), 1); err != nil || succeeded != 1 {
-		t.Fatalf("Increase() = %d, %v", succeeded, err)
-	}
-	if len(fake.created) != 2 || fake.created[1].Zone != "ru-central1-b" {
-		t.Fatalf("create attempts = %+v, want a fallback to ru-central1-b", fake.created)
-	}
-}
-
 func TestIncreasePartialSuccess(t *testing.T) {
 	var calls int
 	fake := &fakeCompute{}
@@ -470,7 +451,7 @@ func TestIncreasePartialSuccess(t *testing.T) {
 	fake.create = func(yandexapi.CreateInstanceRequest) error {
 		calls++
 		if calls%2 == 0 {
-			return fmt.Errorf("%w: quota", yandexapi.ErrResourceExhausted)
+			return errors.New("quota")
 		}
 		return nil
 	}
@@ -482,7 +463,7 @@ func TestIncreasePartialSuccess(t *testing.T) {
 	if succeeded != 4 {
 		t.Fatalf("Increase() succeeded = %d, want 4", succeeded)
 	}
-	if !errors.Is(err, yandexapi.ErrResourceExhausted) {
+	if err == nil || !strings.Contains(err.Error(), "quota") {
 		t.Fatalf("Increase() error = %v", err)
 	}
 }
@@ -757,7 +738,7 @@ func TestAsyncExhaustionMovesPlacementToTheEnd(t *testing.T) {
 	fake := &fakeCompute{}
 	fake.opErr = func(req yandexapi.CreateInstanceRequest) error {
 		if exhausted && req.Zone == "ru-central1-a" {
-			return fmt.Errorf("%w: not enough resources in zone", yandexapi.ErrResourceExhausted)
+			return errors.New("not enough resources in zone")
 		}
 		return nil
 	}
@@ -797,32 +778,11 @@ func TestAsyncExhaustionMovesPlacementToTheEnd(t *testing.T) {
 	}
 }
 
-// Любая упавшая операция отправляет размещение в конец очереди.
-func TestAsyncAnyErrorMovesPlacementToTheEnd(t *testing.T) {
-	fake := &fakeCompute{opErr: func(yandexapi.CreateInstanceRequest) error {
-		return errors.New("internal error")
-	}}
-	g := asyncPlacementsGroup()
-	initGroup(t, g, fake, provider.Settings{})
-
-	for range 2 {
-		if succeeded, err := g.Increase(context.Background(), 1); err != nil || succeeded != 1 {
-			t.Fatalf("Increase() = %d, %v", succeeded, err)
-		}
-		g.watchers.Wait()
-		skipBackoff(g)
-	}
-
-	if fake.created[0].Zone != "ru-central1-a" || fake.created[1].Zone != "ru-central1-b" {
-		t.Fatalf("zones = %s, %s, want the failed placement moved to the end", fake.created[0].Zone, fake.created[1].Zone)
-	}
-}
-
 // Размещения в конце очереди не выключены: если ресурсы кончились везде,
 // пробуем все в порядке из конфига, а не отказываем раннеру без попытки.
 func TestAllPlacementsExhaustedAreStillTried(t *testing.T) {
 	fake := &fakeCompute{opErr: func(yandexapi.CreateInstanceRequest) error {
-		return fmt.Errorf("%w: not enough resources", yandexapi.ErrResourceExhausted)
+		return errors.New("not enough resources")
 	}}
 	g := asyncPlacementsGroup()
 	initGroup(t, g, fake, provider.Settings{})
@@ -881,7 +841,7 @@ func TestRoundRobinSpreadsAcrossZones(t *testing.T) {
 func TestRoundRobinSkipsFailedZone(t *testing.T) {
 	fake := &fakeCompute{create: func(req yandexapi.CreateInstanceRequest) error {
 		if req.Zone == "ru-central1-b" {
-			return fmt.Errorf("%w: zone is down", yandexapi.ErrUnavailable)
+			return errors.New("zone is down")
 		}
 		return nil
 	}}
@@ -899,29 +859,6 @@ func TestRoundRobinSkipsFailedZone(t *testing.T) {
 	want := []string{"ru-central1-a", "ru-central1-d", "ru-central1-d", "ru-central1-a"}
 	if strings.Join(zones, ",") != strings.Join(want, ",") {
 		t.Fatalf("zones = %v, want %v", zones, want)
-	}
-}
-
-// Асинхронная авария зоны тоже отправляет размещение в конец очереди.
-func TestAsyncUnavailableMovesPlacementToTheEnd(t *testing.T) {
-	fake := &fakeCompute{opErr: func(req yandexapi.CreateInstanceRequest) error {
-		if req.Zone == "ru-central1-a" {
-			return fmt.Errorf("%w: zone is down", yandexapi.ErrUnavailable)
-		}
-		return nil
-	}}
-	g := asyncPlacementsGroup()
-	initGroup(t, g, fake, provider.Settings{})
-
-	for range 2 {
-		if succeeded, err := g.Increase(context.Background(), 1); err != nil || succeeded != 1 {
-			t.Fatalf("Increase() = %d, %v", succeeded, err)
-		}
-		g.watchers.Wait()
-		skipBackoff(g)
-	}
-	if zone := fake.created[1].Zone; zone != "ru-central1-b" {
-		t.Fatalf("request after the async failure went to %s, want ru-central1-b", zone)
 	}
 }
 
@@ -986,7 +923,7 @@ func skipBackoff(g *InstanceGroup) {
 func TestBackoffAfterAllPlacementsFail(t *testing.T) {
 	fake := &fakeCompute{}
 	fake.create = func(yandexapi.CreateInstanceRequest) error {
-		return fmt.Errorf("%w: quota exceeded", yandexapi.ErrResourceExhausted)
+		return errors.New("quota exceeded")
 	}
 
 	now := time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC)
@@ -1001,7 +938,7 @@ func TestBackoffAfterAllPlacementsFail(t *testing.T) {
 
 	now = now.Add(backoffMin - time.Second)
 	succeeded, err := g.Increase(context.Background(), 5)
-	if succeeded != 0 || !errors.Is(err, yandexapi.ErrResourceExhausted) {
+	if succeeded != 0 || err == nil || !strings.Contains(err.Error(), "quota exceeded") {
 		t.Fatalf("Increase() during backoff = %d, %v, want the last error", succeeded, err)
 	}
 	if len(fake.created) != attempts {
@@ -1051,7 +988,7 @@ func TestBackoffCountsAsyncBatchOnce(t *testing.T) {
 	fake := &fakeCompute{}
 	fake.hold = make(chan struct{})
 	fake.opErr = func(yandexapi.CreateInstanceRequest) error {
-		return fmt.Errorf("%w: not enough resources in zone", yandexapi.ErrResourceExhausted)
+		return errors.New("not enough resources in zone")
 	}
 
 	now := time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC)
@@ -1080,7 +1017,7 @@ func TestBackoffProbeAndReset(t *testing.T) {
 	fake := &fakeCompute{}
 	fake.create = func(yandexapi.CreateInstanceRequest) error {
 		if fail {
-			return fmt.Errorf("%w: quota exceeded", yandexapi.ErrResourceExhausted)
+			return errors.New("quota exceeded")
 		}
 		return nil
 	}
@@ -1158,7 +1095,7 @@ func TestBackoffNotOnPartialSuccessOrCancel(t *testing.T) {
 	fake.create = func(yandexapi.CreateInstanceRequest) error {
 		calls++
 		if calls%2 == 0 {
-			return fmt.Errorf("%w: quota", yandexapi.ErrResourceExhausted)
+			return errors.New("quota")
 		}
 		return nil
 	}

@@ -7,15 +7,8 @@ import (
 	"errors"
 )
 
-var (
-	// ErrNotFound — инстанса/образа нет.
-	ErrNotFound = errors.New("not found")
-	// ErrResourceExhausted — не хватило квоты или ресурсов зоны/платформы.
-	ErrResourceExhausted = errors.New("resource exhausted")
-	// ErrUnavailable — облако не смогло выполнить запрос (Unavailable,
-	// Internal): так выглядит авария зоны, в другой зоне запрос может пройти.
-	ErrUnavailable = errors.New("unavailable")
-)
+// ErrNotFound — инстанса/образа нет.
+var ErrNotFound = errors.New("not found")
 
 // Статусы инстанса, как их отдаёт Compute API.
 const (
